@@ -32,6 +32,8 @@ Not every sprint needs every stage. A one-line documentation fix does not need a
 
 Commit is a distinct, human-triggered step. AI assistants do not commit on their own initiative — every sprint stops after Human Review and waits for explicit direction.
 
+**Approved task-branch exception.** When an approved task explicitly grants task-branch commit and push authority, the AI implementer may commit to and push that dedicated task branch after Validation. It then opens a PR, and Human Review happens on the exact pushed SHA. Those commits are review checkpoints, not acceptance. Integration into `main` remains a separate, human-triggered decision. Tasks that do not grant this authority keep the default above. See [github-coordination.md](github-coordination.md).
+
 See also: [engineering-principles.md](engineering-principles.md), [role-definitions.md](role-definitions.md), [stop-conditions.md](stop-conditions.md).
 
 For the evidence behind this lifecycle, see [docs/reports/ARCH-001A-Engineering-Workflow-Investigation.md](../reports/ARCH-001A-Engineering-Workflow-Investigation.md).

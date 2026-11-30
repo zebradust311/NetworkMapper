@@ -56,6 +56,9 @@ The canonical sprint lifecycle is defined in
 Investigation → Architecture Review → Implementation → Validation → Human
 Review → Commit.
 
+GitHub-coordinated tasks follow
+[docs/process/github-coordination.md](process/github-coordination.md).
+
 Never skip review.
 
 ---
@@ -158,6 +161,13 @@ Review:
 Only after review:
 
 Commit.
+
+Exception: when an approved task explicitly grants task-branch commit and push
+authority, implementation may be committed and pushed to that dedicated task
+branch so that it can be reviewed as a PR at an exact SHA. Those commits are
+review checkpoints, not acceptance. Merging to `main` always requires a
+separate owner decision. See
+[docs/process/github-coordination.md](process/github-coordination.md).
 
 ---
 

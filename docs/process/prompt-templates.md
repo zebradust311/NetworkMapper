@@ -93,4 +93,6 @@ and a mandatory Implementation Report (see docs/reports/README.md).
 Do not commit.
 ```
 
+For GitHub-coordinated work, the issue template [.github/ISSUE_TEMPLATE/engineering-task.md](../../.github/ISSUE_TEMPLATE/engineering-task.md) carries this content. Its Authority section states commit, push and merge authority explicitly. Replace "Do not commit." only when the approved task grants task-branch commit/push authority (see [github-coordination.md](github-coordination.md)).
+
 See [docs/reports/ARCH-001A-Engineering-Workflow-Investigation.md](../reports/ARCH-001A-Engineering-Workflow-Investigation.md) for the evidence behind this shape.

@@ -12,6 +12,7 @@ This is the authoritative entry point for NetworkMapper's engineering workflow �
 - [stop-conditions.md](stop-conditions.md) — situations that require work to stop immediately.
 - [validation-workflow.md](validation-workflow.md) — when to use `validate`, `validate --all`, `benchmark`, and `diagnostics`.
 - [prompt-templates.md](prompt-templates.md) — canonical prompt shapes for Investigation, Architecture, and Implementation sprints.
+- [github-coordination.md](github-coordination.md) — how tasks, status, permission requests and review flow through GitHub issues and PRs, including the approved task-branch commit/push exception.
 
 ## Where Process Documentation Lives
 
