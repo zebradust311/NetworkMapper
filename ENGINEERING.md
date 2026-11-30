@@ -345,6 +345,11 @@ Never combine multiple unrelated objectives into one sprint.
 See also [docs/process/engineering-principles.md](docs/process/engineering-principles.md)
 and [docs/process/role-definitions.md](docs/process/role-definitions.md).
 
+Tasks coordinated through GitHub issues and pull requests follow
+[docs/process/github-coordination.md](docs/process/github-coordination.md),
+including the approved task-branch commit/push exception. Integration into
+`main` always remains a separate owner decision.
+
 ---
 
 # Validation Workflow
@@ -482,6 +487,11 @@ Every completed sprint receives:
 - A narrow implementation scope.
 
 Avoid mixing unrelated work.
+
+When an approved task grants task-branch commit authority, the task branch may
+carry several focused checkpoint commits for review. How they are integrated
+into `main` is the owner's decision (see
+[docs/process/github-coordination.md](docs/process/github-coordination.md)).
 
 Good:
 
