@@ -1,0 +1,790 @@
+# PLAN-030 — Read-Only Scanner Network Context
+
+# Status
+
+Draft. Not approved for implementation.
+
+Approval: none. Issue #5 (PLAN-SCANNER-CONTEXT) authorizes writing this plan only. Neither this document's presence on a branch nor a later documentation merge authorizes product implementation. Implementation needs a separate, explicit owner decision after independent review.
+
+Design source: [ARCH-030](../reports/ARCH-030-Portable-Network-Evidence-Without-SNMP.md), Option R1 (§8.1), claim boundaries (§6), limitations (§4.3) and implementation choices (§9.2). Background: [ARCH-026](../reports/ARCH-026-Gateway-Relationship-Evidence-Readiness.md) and [ARCH-029](../reports/ARCH-029-Inventory-Mapping-Reporting-Capability-Boundaries.md).
+
+Baseline: `main` @ `91eb3b01377942fa55e7374b68cdda494e2f5ef4`. All file and line references are as of that commit.
+
+Production Code Modified: No. This is a planning document only.
+
+New ADR Required: No, under the recommended scope. The plan keeps scanner context out of observations, identity, relationships, `observations.json` and `.nmproj`, so ADR-010, ADR-011 (with Amendment 1), ADR-012 and ADR-013 (with Amendment 1) are unchanged. An ADR becomes necessary only if a later decision promotes scanner facts into observations or registers `default_gateway` (ARCH-030 §7.3, §9.1 decision 4).
+
+Labels used below: **[Repo]** is a fact read from the repository at the baseline. **[Official]** is a fact from cited primary documentation. **[Decision Dn]** is a technical choice this plan recommends; a reviewer may change it without an owner policy decision. **[Owner Pn]** is a policy or scope proposal that needs Myles's decision. **[Gate]** is an acceptance gate. **[Assumption]** is unverified.
+
+---
+
+## 1. Scope
+
+### 1.1 What the capability does
+
+Once per run, after scan targets are known and **before discovery starts**, NetworkMapper takes one read-only snapshot of the scanning computer's own network configuration:
+
+- IP interfaces: index, alias, interface type, connection state, interface metric and DHCP setting per address family;
+- unicast addresses and prefix lengths;
+- configured routes relevant to the run, including all default routes (configured gateways);
+- DNS server addresses per interface and family, in the order Windows reports them;
+- the DHCPv4 server address per interface, where Windows reports one;
+- OS route lookups for a bounded set of explicitly identified destination addresses chosen from the scan targets (Section 6).
+
+The snapshot carries its collection time window, collection method and per-section status. The console and `report.md` render it from the same captured object. It describes **this computer only**. Route content is **configured** or **OS-selected**, never measured reachability.
+
+### 1.2 What it does not do
+
+- It is not an SNMP replacement and adds no physical-topology knowledge.
+- It does not infer any other host's gateway.
+- It does not solve portable discovery packaging. NetworkMapper still depends on Nmap and, for its current discovery modes, on Npcap (ARCH-030 §5.1).
+- It does not read the neighbor cache. Neighbor-cache collection and gateway-MAC consistency (ARCH-030 C2) are deferred from this first capability.
+- It does not create `RelationshipObservation`s or identity observations, change resolvers, categories or cardinality, or register `default_gateway`.
+- It does not change `observations.json`, the replay command, `.nmproj` serialization, `devices.csv` or `relationships.csv`.
+- It does not change `source_run` values or introduce a shared run identifier.
+- It does not read remote hosts' configuration, use credentials, send probes, or capture packets.
+- It does not promise capture of the entire network, or even of every route on the scanner (Section 5.4).
+
+### 1.3 Duplicate-work check
+
+**[Repo]** `ROADMAP.md` has no scanner-context, run-context or ARCH-030 entry. `docs/plans/` has no overlapping plan. ARCH-030 §8.5 is the only prior proposal. The nearest existing code is `detect_local_subnet()` (`networkmapper/discovery/local_subnet.py:139-167`), which this plan leaves unchanged.
+
+---
+
+## 2. Current Implementation Boundaries
+
+| Area | Fact at baseline **[Repo]** | Consequence for this plan |
+|---|---|---|
+| Target selection | `Application.run()` resolves targets from `--subnet` (`application.py:94`, `_parse_subnets` `:505-543`, IPv4 only `:530-536`) or from `detect_local_subnet()` (`:95-110`) | The snapshot is taken immediately after `:110`, when the target list is final, and before providers are built (`:112-115`) |
+| Auto-detection | `detect_local_subnet()` uses a UDP `connect()` to `8.8.8.8:80`, which its docstring says transmits no packet (`local_subnet.py:48-75`), then PowerShell `Get-NetIPAddress` with a 5 s timeout (`:95-119`). Any failure returns `None` | Precedent for structured PowerShell reads and injected runners (`:139-143`). Unchanged by this plan |
+| Discovery | `engine.discover()` at `application.py:144`. `NmapProvider.discover()` assigns a fresh `uuid4().hex` per call (`nmap_provider.py:132`) as `source_run` (`:184`) | Scanner context is correlated with a run by being in the same run's `RunMetadata` and `report.md`, not through `source_run` |
+| Run metadata | `RunMetadata` is a frozen dataclass: `generated_at`, `scan_profile`, `customer_name`, `device_count`, `version` (`reporting/report_run.py:11-24`). It is built after discovery (`application.py:221-226`) | New optional fields with defaults (Section 4.6). Directory naming in `build_report_run_paths` (`report_run.py:63-66`) is unchanged |
+| Report | `MarkdownExporter.export(project, output_path, *, run_metadata=None)` renders `# Run Metadata` first when metadata is given (`markdown_exporter.py:30-73`) | The new section is rendered from `run_metadata`, directly after Run Metadata |
+| Replay artifact | `ObservationJsonExporter` writes `project.observations` only (PLAN-029 D3; `application.py:229-235`) | Untouched. Scanner context never enters it |
+| Tests | `tests/test_application_cli.py` patches `detect_local_subnet` in `_run_application` (`:50-129`) and at six ad hoc sites (patch blocks at `:260`, `:502`, `:564`, `:712`, `:739`, `:772`). `tests/test_identity_pipeline.py:134-153` does **not**, and runs with `sys.argv = ["networkmapper"]` (`:146`), so it performs a real local read on the test machine (ARCH-030 §7.5) | Every `Application.run()` test site must patch the new collector, and the identity-pipeline gap is fixed first (Section 9.1, Step 0) |
+
+---
+
+## 3. Decisions
+
+### 3.1 Technical decisions recommended by this plan
+
+| # | Decision | Rationale |
+|---|---|---|
+| **D1** | **Run context, not observations.** The snapshot is a value carried in `RunMetadata` and rendered. It is never converted to `IdentityObservation` or `RelationshipObservation`, and no resolver reads it | ARCH-030 Option R1 and §7.3. Keeps ADR-011/012/013 unchanged and keeps it out of `observations.json` (ADR-011 Amendment 1, Decision 4) |
+| **D2** | **New package `networkmapper/scanner_context/`**, separate from `discovery/` (which holds providers) and from `reporting/` (which renders) | Scanner context is neither a discovery nor an enrichment provider (ARCH-030 §7.1). A separate package makes the import-boundary guard tests (Section 9.2) simple |
+| **D3** | **Collection is separate from interpretation.** The reader returns raw section data. A pure parser builds the snapshot. A pure view builder interprets the snapshot for rendering. Renderers read only the view | Requirement 7. Interpretation is testable without any reader, and no rendering path can trigger a read |
+| **D4** | **Collection mechanism: structured PowerShell, two invocations** (configuration, then route lookups), each emitting JSON that Python parses with the standard library (Section 7) | Existing precedent, stdlib-only, cmdlets expose the needed fields. Native-API comparison in Section 7.4 |
+| **D5** | **Privacy by projection.** The PowerShell scripts select only the allow-listed properties. Excluded fields (for example MAC addresses) are never requested, rather than collected and filtered | A field never read cannot leak through a later rendering or debugging change |
+| **D6** | **Route method: route-consistent partition plus bounded identified-address lookups** (Section 6). Partition boundaries come from the configured route table. Each contiguous part gets at most one OS lookup, for one named address. Output states the lookup result for that address only | Requirement 5. Avoids ranking routes in Python (ARCH-030 §4.3) and never generalizes one address to a range |
+| **D7** | **One snapshot per run**, before discovery. No second snapshot after discovery in the first version | Smallest useful step. A changed configuration during the scan is disclosed as a limitation (Section 5.5), not detected |
+| **D8** | **Fail soft, never raise.** `collect_scanner_context()` always returns a snapshot. Every failure becomes a bounded status and issue code. The existing scan continues unchanged | Requirement 3 |
+| **D9** | **Numeric, total ordering** for every collection, with explicit tie breakers (Section 4.7). DNS server order is the exception: it is preserved as reported, because the order is meaningful | Requirement 6 |
+| **D10** | **No new identifier.** Correlation with observations is by run: the snapshot lives in the same `RunMetadata` and the same `report.md` as that run's other artifacts. `source_run` semantics are unchanged | Requirement 4 and issue scope |
+| **D11** | **Scan targets recorded in `RunMetadata`** (`scan_targets`, `target_source`), rendered in Run Metadata whenever present, independent of whether scanner context is enabled | ARCH-030 §8.1 item 4; closes ARCH-026 §8.3 / §10.1 step 5. See compatibility note C2 (Section 10) |
+| **D12** | **Timestamps:** naive local `datetime.now()` at collection start and end, matching `RunMetadata.generated_at` and provider `observed_at`. Never normalized | Consistency with existing conventions (PLAN-029 §6) |
+| **D13** | **Bounded work:** at most 64 route lookups per run, at most 256 parts per target, and a 15 s timeout per PowerShell invocation. Limits are module constants and every limit hit is reported | Prevents a pathological route table from delaying the scan without disclosure |
+
+### 3.2 Owner proposals (need Myles's decision)
+
+These are proposals with recommended defaults, not decisions. The plan is written so each can change without architectural rework.
+
+| # | Proposal | Recommended default | Alternatives |
+|---|---|---|---|
+| **P1** | **Collection trigger** | **Opt-in**: collected only with a new `--scanner-context` flag, until Gate G1 (Section 11) passes and the owner decides otherwise | Default-on with a `--no-scanner-context` opt-out |
+| **P2** | **Collected fields** | Allow-list in Section 5.2. Never collected: MAC addresses, adapter hardware descriptions, Wi-Fi network or profile names, DNS suffixes and search lists, DHCP lease times, the computer's hostname, proxy settings, neighbor cache | Add or remove specific fields |
+| **P3** | **Output destinations** | Console and `report.md` only. Not `devices.csv`, `relationships.csv`, `observations.json`, `.nmproj`, the workbench file, runtime telemetry or any separate artifact | Also write a separate machine-readable snapshot file (not proposed for the first version) |
+| **P4** | **Audience** | `report.md` is treated as a **local engineering artifact** under the gitignored `output/` directory. The section heading and preamble say it describes the technician's computer. No customer-facing report exists today; any future customer-facing report must decide inclusion again, defaulting to excluded | Allow inclusion in customer-facing material now |
+| **P5** | **IPv6** | Collect IPv6 addresses, default routes and DNS servers as context. Render them, except temporary (privacy-extension) addresses, which are counted but not shown. No IPv6 target claims | Collect IPv6 but render counts only; or omit IPv6 entirely |
+| **P6** | **Interface aliases** | Rendered, because they are how a technician tells interfaces apart. Disclosed in the preamble that aliases can be user-chosen names | Replace aliases with `Interface <index>` |
+
+No new customer-report system, redaction mode or approval flow is proposed.
+
+---
+
+## 4. Data Contract
+
+All types live in `networkmapper/scanner_context/models.py`, are frozen dataclasses or `StrEnum`s, and use only the standard library. Addresses are stored as canonical strings produced by `ipaddress` (`str(ipaddress.ip_address(...))`, `str(ipaddress.ip_network(..., strict=True))`). Every comparison uses parsed `ipaddress` objects, never string ordering.
+
+### 4.1 Enumerations
+
+| Enum | Values | Meaning |
+|---|---|---|
+| `CollectionStatus` | `COMPLETE`, `PARTIAL`, `UNAVAILABLE`, `NOT_SUPPORTED` | Snapshot-level outcome. `PARTIAL`: at least one section or field failed but some data was read. `UNAVAILABLE`: nothing usable was read. `NOT_SUPPORTED`: not Windows; nothing was attempted |
+| `SectionStatus` | `COLLECTED`, `UNAVAILABLE`, `TIMED_OUT`, `NOT_ATTEMPTED` | Per section |
+| `SectionName` | `INTERFACES`, `ADAPTERS`, `ADDRESSES`, `ROUTES`, `DNS_SERVERS`, `DHCP_SERVERS`, `ROUTE_LOOKUPS` | Fixed order used for rendering and sorting |
+| `IssueCode` | `UNSUPPORTED_PLATFORM`, `POWERSHELL_NOT_FOUND`, `POWERSHELL_FAILED`, `TIMEOUT`, `INVALID_OUTPUT`, `SECTION_FAILED`, `FIELD_INVALID`, `RECORD_DUPLICATE`, `ENCODING_LOSSY`, `LOOKUP_FAILED`, `LOOKUP_LIMIT`, `PART_LIMIT`, `INCONSISTENT_SNAPSHOT`, `INTERNAL_ERROR` | Bounded reasons. Messages never include raw command output or exception messages, only exception **type names** |
+| `TargetSource` | `OPERATOR`, `AUTO_DETECTED` | Whether targets came from `--subnet` or `detect_local_subnet()` |
+| `AddressFamily` | `IPV4`, `IPV6` | |
+| `RouteRole` | `DEFAULT`, `ON_LINK`, `VIA_NEXT_HOP`, `LOCAL_HOST`, `DIRECTED_BROADCAST`, `LOOPBACK` | Derived from the route's fields only (Section 5.3). A label, not a preference |
+| `LookupStatus` | `FOUND`, `FAILED`, `TIMED_OUT`, `NOT_LOOKED_UP_LIMIT`, `NOT_APPLICABLE` | Per identified address |
+| `LookupReason` | `PART_REPRESENTATIVE` | Why the address was looked up. Single value in the first version, kept for extension |
+
+### 4.2 Snapshot
+
+```python
+@dataclass(frozen=True)
+class ScannerContextSnapshot:
+    status: CollectionStatus
+    collection_method: str            # "powershell-nettcpip/1"
+    started_at: datetime | None       # None only for NOT_SUPPORTED
+    completed_at: datetime | None
+    target_source: TargetSource
+    requested_targets: tuple[str, ...]   # canonical IPv4 CIDRs, Section 4.7 order
+    sections: tuple[SectionResult, ...]  # one per SectionName, SectionName order
+    interfaces: tuple[ScannerInterface, ...]
+    routes: tuple[ConfiguredRoute, ...]  # relevant routes only (Section 5.3)
+    routes_seen: int | None              # total routes read before filtering
+    lookups: tuple[RouteLookup, ...]
+    issues: tuple[CollectionIssue, ...]
+```
+
+```python
+@dataclass(frozen=True)
+class SectionResult:
+    section: SectionName
+    status: SectionStatus
+    issue: IssueCode | None
+
+@dataclass(frozen=True)
+class CollectionIssue:
+    code: IssueCode
+    section: SectionName | None
+    subject: str | None   # a canonical address, prefix or "if:<index>"; never free text
+    detail: str | None    # exception type name or a fixed phrase from Section 8; never raw output
+```
+
+### 4.3 Interfaces and addresses
+
+```python
+@dataclass(frozen=True)
+class ScannerInterface:
+    interface_index: int
+    alias: str | None
+    interface_type: int | None        # IANA ifType number, rendered via a fixed label map
+    adapter_status: str | None        # e.g. "Up", "Disconnected", as an enum name
+    families: tuple[InterfaceFamilySettings, ...]  # IPv4 before IPv6
+    addresses: tuple[InterfaceAddress, ...]
+    dns_servers: tuple[DnsServerList, ...]          # IPv4 before IPv6
+    dhcpv4_server: str | None
+
+@dataclass(frozen=True)
+class InterfaceFamilySettings:
+    family: AddressFamily
+    connection_state: str | None      # "Connected" / "Disconnected"
+    interface_metric: int | None
+    dhcp_enabled: bool | None
+
+@dataclass(frozen=True)
+class InterfaceAddress:
+    family: AddressFamily
+    address: str
+    prefix_length: int
+    prefix_origin: str | None         # e.g. "Dhcp", "Manual", "WellKnown"
+    suffix_origin: str | None         # "Random" marks an IPv6 temporary address (P5)
+    address_state: str | None         # e.g. "Preferred", "Tentative"
+
+@dataclass(frozen=True)
+class DnsServerList:
+    family: AddressFamily
+    servers: tuple[str, ...]          # order preserved as reported
+```
+
+`interface_type` is stored as the number. A fixed map in `view.py` renders known values (6 Ethernet, 71 Wi-Fi, 24 Loopback, 131 Tunnel, 53 Virtual (proprietary)) and anything else as `ifType <n>`. Enum-name strings such as `Connected` are stored as reported and rendered unchanged. **[Assumption]** CIM enum names are not localized, unlike `ipconfig` labels (PLAN-013A §Step 3). Gate G1 confirms this on a non-English locale only if the owner authorizes that variant.
+
+### 4.4 Routes
+
+```python
+@dataclass(frozen=True)
+class ConfiguredRoute:
+    family: AddressFamily
+    destination_prefix: str           # canonical CIDR
+    next_hop: str | None              # None means on-link (0.0.0.0 or ::)
+    interface_index: int
+    route_metric: int | None          # the route's metric offset
+    interface_metric: int | None      # copied from the interface's family settings at parse time
+    protocol: str | None              # e.g. "NetMgmt", "Dhcp", "Local", "RouterAdvertisement"
+    role: RouteRole
+```
+
+Effective metric is **rendered** as `route_metric + interface_metric` when both are present, labeled with Microsoft's definition (Section 5.3). It is never used to rank or select.
+
+### 4.5 Route lookups
+
+```python
+@dataclass(frozen=True)
+class RouteLookup:
+    destination: str                  # the one address looked up
+    reason: LookupReason
+    status: LookupStatus
+    source_address: str | None        # local address Windows selected
+    interface_index: int | None
+    route_destination_prefix: str | None
+    route_next_hop: str | None        # None means on-link
+    route_metric: int | None
+    error_type: str | None            # exception type name on FAILED
+```
+
+### 4.6 `RunMetadata` integration
+
+`networkmapper/reporting/report_run.py` gains three optional fields, after `version`:
+
+```python
+    scan_targets: tuple[str, ...] = ()
+    target_source: TargetSource | None = None
+    scanner_context: ScannerContextSnapshot | None = None
+```
+
+- Defaults keep every existing constructor valid (`tests/test_report_run.py`, `tests/test_markdown_exporter.py`, `tests/test_observation_capture.py`).
+- `build_report_run_paths` does not read the new fields. Directory names are unchanged.
+- `RunMetadata` is still built once, after discovery. `Application` passes the snapshot it captured before discovery. Nothing is recollected.
+- `report_run.py` imports `TargetSource` and `ScannerContextSnapshot` from `networkmapper.scanner_context.models`, which imports nothing from `reporting/` (no cycle).
+
+### 4.7 Ordering, duplicates, nullable fields and timestamps
+
+All sort keys are tuples of integers, booleans and strings. `None` never meets a comparison: each nullable position is encoded as `(value is None, value or <zero of its type>)`, so `None` sorts last.
+
+| Collection | Total sort key |
+|---|---|
+| `requested_targets` | `(int(network_address), prefix_length)` |
+| `interfaces` | `(interface_index,)`. Unique after parsing (see duplicates) |
+| `families`, `dns_servers` | `(family_rank,)` with IPv4 = 0, IPv6 = 1 |
+| `addresses` | `(family_rank, int(address), prefix_length, prefix_origin?, suffix_origin?, address_state?)` |
+| `routes` | `(family_rank, int(network_address), prefix_length, interface_index, next_hop is None, int(next_hop) or 0, route_metric?, protocol?)` |
+| matched routes within a part | same as `routes`. Rendered with the note "listed in address order, not preference order" |
+| target parts | `(target sort key, int(first_address))` |
+| `lookups` | `(int(destination),)`. Unique: an address is looked up at most once per run |
+| `issues` | `(code, section rank, subject?, detail?)` |
+| `sections` | `SectionName` declaration order |
+| DNS `servers` | **Not sorted.** Windows' order is the resolver preference order and is preserved. Exact duplicates within one list are kept, because removing them would change the reported configuration |
+
+`?` marks a nullable position, encoded as above.
+
+**Duplicates.** Records that are equal in every parsed field are collapsed to one and a `RECORD_DUPLICATE` issue is recorded once per section. Two interface records with the same index but different fields keep the first in sort order of their full field tuple and record `INCONSISTENT_SNAPSHOT` with `subject="if:<index>"`.
+
+**Timestamps.** `started_at` is taken immediately before the first reader call. `completed_at` is taken after the last reader call returns or times out. Both are naive local `datetime.now()` values from the scanner's clock (D12). They bound when values were read. They do not make the reads atomic: the two PowerShell invocations, and the cmdlets within one invocation, read at slightly different moments (Section 5.5).
+
+---
+
+## 5. Collection Scope
+
+### 5.1 Timing
+
+| Moment | Action |
+|---|---|
+| After target resolution (`application.py:110`) | If enabled (P1), call `collect_scanner_context(...)` once |
+| Immediately after | Print the console block (Section 7.6) |
+| Discovery (`:144`) and everything after | Unchanged |
+| Report generation (`:221-251`) | `RunMetadata` carries the snapshot. `MarkdownExporter` renders it |
+
+Collection happens before discovery so that it describes the configuration the scan started with, and so that Nmap's own activity cannot affect what is read. It reflects **requested targets**, not discovery outcomes. The first version makes no per-discovered-host route lookups and does not correlate discovered devices with parts. That correlation is a possible later addition, listed in Section 12.
+
+### 5.2 Fields (allow-list, P2)
+
+| Section | Cmdlet **[Official]** | Properties selected (projected in the script, D5) |
+|---|---|---|
+| `INTERFACES` | `Get-NetIPInterface` ("gets an IP interface, including IPv4 and IPv6 addresses, and the associated address configuration") | `InterfaceIndex`, `InterfaceAlias`, `AddressFamily`, `ConnectionState`, `InterfaceMetric`, `Dhcp` |
+| `ADAPTERS` | `Get-NetAdapter -IncludeHidden` ("By default only visible adapters are returned") | interface index, interface type (IANA number), status. **Not** MAC address, **not** description |
+| `ADDRESSES` | `Get-NetIPAddress` (already used by `local_subnet.py:111-112`) | `InterfaceIndex`, `IPAddress`, `PrefixLength`, `AddressFamily`, `PrefixOrigin`, `SuffixOrigin`, `AddressState` |
+| `ROUTES` | `Get-NetRoute`, active store only (the store-selection parameter is pinned in Step 2) | `DestinationPrefix`, `NextHop`, `InterfaceIndex`, `RouteMetric`, `Protocol`, `AddressFamily` |
+| `DNS_SERVERS` | `Get-DnsClientServerAddress` ("Gets DNS server IP addresses from the TCP/IP properties on an interface") | interface index, address family, server address list |
+| `DHCP_SERVERS` | `Get-CimInstance Win32_NetworkAdapterConfiguration` (`DHCPEnabled`, `DHCPServer`: "IP address of the dynamic host configuration protocol (DHCP) server", `InterfaceIndex`) | `InterfaceIndex`, `DHCPServer` for IP-enabled adapters. Stored only if it parses as an IPv4 address |
+| `ROUTE_LOOKUPS` | `Find-NetRoute -RemoteIPAddress <a>` ("Finds the best local IP address and the best route to reach a remote address"; returns a `NetIPAddress` and a `NetRoute`) | selected local address; selected route's destination prefix, next hop, interface index, metric |
+
+**Property names to pin at implementation.** The consulted cmdlet pages document parameters, not output property lists. For example, the `Get-DnsClientServerAddress` page does not name its server-list property, and the `Get-NetAdapter` page does not list `InterfaceType` or `Status`. Implementation Step 2 must confirm each selected property name against current Microsoft class documentation (`MSFT_NetIPInterface`, `MSFT_NetAdapter`, `MSFT_NetIPAddress`, `MSFT_NetRoute`, `MSFT_DNSClientServerAddress`) and cite it in code comments. The parser treats a missing property as a field-level `FIELD_INVALID`, never as a guessed value. Shapes are confirmed on a real system only through Gate G1, never by reading the developer's machine.
+
+### 5.3 Relevant routes and roles
+
+All routes are read, `routes_seen` records the count, and only relevant routes are kept:
+
+1. every default route (`0.0.0.0/0`, `::/0`): role `DEFAULT`;
+2. every IPv4 route whose prefix overlaps at least one requested target;
+3. no other routes. Multicast, unrelated host routes and unrelated subnets are counted in `routes_seen` but not stored.
+
+Roles are assigned from the route's own fields and the scanner's own addresses only:
+
+| Role | Rule |
+|---|---|
+| `DEFAULT` | prefix length 0 |
+| `LOOPBACK` | destination within `127.0.0.0/8` or `::1/128` |
+| `LOCAL_HOST` | full-length prefix (/32 or /128) equal to one of the scanner's own addresses |
+| `DIRECTED_BROADCAST` | /32 equal to the broadcast address of an on-link prefix on the same interface |
+| `ON_LINK` | next hop is `0.0.0.0` / `::` |
+| `VIA_NEXT_HOP` | anything else |
+
+Rules are applied in table order; the first match wins. **[Official]** Microsoft documents that the effective metric is the sum of the route metric and the interface metric. The consulted pages do not document how prefix length and metric interact, so this plan never ranks routes (ARCH-030 §4.3).
+
+### 5.4 What is and is not captured
+
+- Every IP interface Windows reports, including hidden adapters. The rendered interface table shows interfaces that are connected for at least one family, plus any interface referenced by a stored route or a lookup. Others are counted in one line ("3 other interfaces not shown: disconnected and not referenced").
+- IPv4 targets only, because `--subnet` is IPv4-only (`application.py:530-536`). IPv6 is context only (P5).
+- Not captured: routes unrelated to the targets, persistent-store routes that are not active, firewall or VPN-client policy, proxy settings, any per-application routing, and anything about other computers.
+
+### 5.5 Configuration changes
+
+- **During collection.** Reads are not atomic. If a lookup reports an interface index absent from `interfaces`, or a selected route absent from `routes`, the parser records `INCONSISTENT_SNAPSHOT` with the subject, and the view prints "Configuration may have changed during collection".
+- **During the scan.** Not detected in the first version (D7). The rendered preamble states that the snapshot was taken before discovery and that later changes, such as a VPN connecting, are not reflected.
+
+---
+
+## 6. Route Method
+
+### 6.1 Route-consistent partition (pure)
+
+`networkmapper/scanner_context/partition.py`:
+
+```python
+def partition_target(
+    target: ipaddress.IPv4Network,
+    routes: Sequence[ConfiguredRoute],      # relevant IPv4 routes
+    own_addresses: Sequence[ipaddress.IPv4Address],
+    *,
+    max_parts: int = MAX_PARTS_PER_TARGET,  # 256
+) -> TargetPartition
+```
+
+1. **Boundary routes:** IPv4 routes overlapping `target`, excluding roles `LOCAL_HOST` and `DIRECTED_BROADCAST`. Those two describe addresses on this computer and broadcast forwarding, not paths toward hosts. They stay in the snapshot.
+2. **Cut points:** for each boundary route, its first address and last address + 1, clipped to `target`. For each own address inside `target`, the address and address + 1.
+3. **Ranges:** sort cut points as integers and form contiguous ranges covering `target` exactly.
+4. **Matched set:** for each range, the set of boundary routes whose prefix contains it. By construction every address in a range is matched by exactly the same set.
+5. **Merge:** join adjacent ranges whose matched sets are equal and which contain no own address.
+6. **Own address:** a range consisting of one own address becomes a part flagged `own_address=True`.
+7. **Limit:** if the part count exceeds `max_parts`, keep the first `max_parts` in address order and record `PART_LIMIT` with the target as subject.
+
+```python
+@dataclass(frozen=True)
+class TargetPart:
+    first_address: str
+    last_address: str
+    address_count: int
+    matched_routes: tuple[ConfiguredRoute, ...]   # Section 4.7 order
+    own_address: bool
+    representative: str | None                    # Section 6.2
+
+@dataclass(frozen=True)
+class TargetPartition:
+    target: str
+    parts: tuple[TargetPart, ...]
+    truncated: bool
+```
+
+The partition is a **statement about configured routes**: "every address in this part is matched by these configured routes". It is not a statement about which route Windows selects. An empty matched set means no configured route matches, which is itself a configuration fact.
+
+### 6.2 Identified-address lookups (collection)
+
+- **Representative:** the lowest address in the part that is not the target's network address, not the target's broadcast address (for prefixes up to /30), not an own address, and not loopback. If none exists (for example an own-address part, or a part that is only a network address), `representative` is `None` and the part's lookup is `NOT_APPLICABLE`.
+- **Lookups** run for representatives across all targets in `(target, first_address)` order, up to `MAX_ROUTE_LOOKUPS = 64` per run. The rest are `NOT_LOOKED_UP_LIMIT` and one `LOOKUP_LIMIT` issue is recorded.
+- **Output wording** names the address: "Windows selected, for 203.0.113.1: next hop 192.0.2.1 on Ethernet". It never says "for this part", and never "reached via".
+
+**Why this is bounded and not generalized.** The partition guarantees the matched configured routes are identical across a part. **[Assumption]** Windows' choice should then be the same for every address in the part, because selection depends on the destination through the matching routes. Microsoft does not document that, so the output reports the selection for the looked-up address only and lists the part's matched configured routes beside it. The reader sees both facts and their scope.
+
+### 6.3 Corner cases
+
+| Case | Partition result | Lookup | Rendered statement |
+|---|---|---|---|
+| Whole target on-link | One part (or two around an own address) matched by the on-link route and the default route | One per part | Matched routes listed; selection for the named address |
+| More-specific VPN route splits a target | Two parts with different matched sets | One per part | "Target is split across 2 parts with different configured routes" |
+| Mixed: several splits | Up to 256 parts | Up to 64 lookups overall | Limits reported when hit |
+| No configured route | One part, empty matched set | Lookup still attempted for the representative | "No configured route matches this part." A lookup failure is reported as "Windows returned no route for <a>" with the error type, without claiming why |
+| Own address inside target | Single-address part, `own_address=True` | `NOT_APPLICABLE` | "<a> is this computer's own address" |
+| Target equals own /32 | One own-address part | `NOT_APPLICABLE` | as above |
+| Loopback target (`127.0.0.0/8`, accepted by `_parse_subnets`) | Matched by the loopback route | Representative skipped (loopback) | "Loopback range on this computer" |
+| Multiple default routes | Both appear in matched sets | Selection for the named address only | Both listed with route metric, interface metric and their sum. No "preferred" label |
+| Route on a disconnected interface | Included as configured | Whatever Windows returns | Interface state shown beside the route |
+| Lookup selects a route not in the stored table | — | `FOUND` | Shown, plus `INCONSISTENT_SNAPSHOT` note |
+| `/31` and `/32` targets | Representative rules skip network/broadcast exclusion for prefixes longer than /30 | As normal | As normal |
+| Routes section failed | No partition; parts unavailable | Not attempted | "Routes could not be read; target routes not shown" |
+
+---
+
+## 7. Mechanism and Interfaces
+
+### 7.1 Modules and symbols
+
+| File | Symbols | Purity |
+|---|---|---|
+| `networkmapper/scanner_context/__init__.py` | Re-exports `collect_scanner_context`, `ScannerContextSnapshot`, `ScannerContextView` | — |
+| `networkmapper/scanner_context/models.py` | Section 4 types and enums | Pure |
+| `networkmapper/scanner_context/powershell_reader.py` | `PowerShellRunner = Callable[[str, float], bytes]`, `run_powershell(script, timeout) -> bytes` (the only function that starts a process), `CONFIGURATION_SCRIPT`, `build_lookup_script(addresses)`, `read_configuration(runner)`, `read_route_lookups(addresses, runner)` | I/O only through `runner` |
+| `networkmapper/scanner_context/parsing.py` | `parse_configuration(raw) -> ParsedConfiguration`, `parse_lookups(raw, requested) -> tuple[RouteLookup, ...]` | Pure |
+| `networkmapper/scanner_context/partition.py` | `partition_target`, `TargetPart`, `TargetPartition`, `select_representative`, `MAX_PARTS_PER_TARGET` | Pure |
+| `networkmapper/scanner_context/collector.py` | `collect_scanner_context(targets, *, target_source, runner=run_powershell, clock=datetime.now, platform=sys.platform) -> ScannerContextSnapshot`, `MAX_ROUTE_LOOKUPS`, `POWERSHELL_TIMEOUT_SECONDS = 15.0` | Orchestration |
+| `networkmapper/scanner_context/view.py` | `ScannerContextView.from_snapshot(snapshot)` with interface rows, gateway rows, partitions with lookups, notes and limitation lines | Pure |
+| `networkmapper/reporting/scanner_context_rendering.py` | `render_scanner_context_console(view) -> list[str]`, `render_scanner_context_markdown(view) -> list[str]` | Pure |
+
+Modified:
+
+| File | Change |
+|---|---|
+| `networkmapper/reporting/report_run.py` | Three optional `RunMetadata` fields (Section 4.6) |
+| `networkmapper/exporters/markdown_exporter.py` | `_render_run_metadata` adds `- Scan Targets: ...` and `- Target Source: ...` lines when present (D11). `export` appends the scanner-context section after Run Metadata when `run_metadata.scanner_context` is not `None` |
+| `networkmapper/application.py` | `--scanner-context` flag (P1); `TargetSource` tracking at `:94-110`; one collector call after `:110`; console print; pass `scan_targets`, `target_source`, `scanner_context` into `RunMetadata` at `:221-226` |
+
+Unchanged: `networkmapper/discovery/` (including `local_subnet.py`), `observations/`, `identity/`, `relationships/`, `project/`, `exporters/observation_json_exporter.py`, `csv_exporter.py`, `relationship_csv_exporter.py`, `devtools/` (including `replay_observations.py` and `validate.py`), `docs/ADR.md`, `requirements` files.
+
+### 7.2 Configuration script contract
+
+One `powershell.exe -NoProfile -NonInteractive -NoLogo -Command <script>` invocation. The script:
+
+- wraps each section in its own `try { ... } catch { ... }`, so one failing cmdlet yields `{"ok": false, "error": "<exception type name>"}` for that section only;
+- projects each object with `Select-Object` to the allow-listed properties, casting enums to their names, so the JSON shape is owned by this script rather than by default CIM serialization;
+- emits one object `{"format": "networkmapper.scanner-config", "version": 1, "sections": {...}}` with `ConvertTo-Json -Depth 5 -Compress`. **[Official]** ConvertTo-Json's default depth is 2, and it "emits a warning if the number of levels in an input object exceeds this number"; the explicit depth avoids silent truncation;
+- tries to set UTF-8 console output encoding, ignoring failure. Python decodes stdout as UTF-8 with `errors="replace"` and records `ENCODING_LOSSY` if a replacement character appears;
+- does not pass `-ExecutionPolicy`. **[Official]** Execution policy "controls the conditions under which PowerShell loads configuration files and runs scripts", and `Restricted` "permits individual commands". Whether a `-Command` string counts as a script is not stated on the page; Gate G1 covers it indirectly, and failure maps to `POWERSHELL_FAILED`;
+- takes no external input. It is a constant string.
+
+### 7.3 Lookup script contract
+
+`build_lookup_script(addresses)` accepts only `ipaddress.IPv4Address` objects and embeds `str(address)` (digits and dots only) as single-quoted literals. Operator input never reaches the script. For each address it runs `Find-NetRoute -RemoteIPAddress '<a>' -ErrorAction Stop` in its own `try/catch` and emits `{"address": "<a>", "ok": true, "source": ..., "route": {...}}` or `{"address": "<a>", "ok": false, "error": "<type>"}`. It is skipped entirely when there are no representatives or the routes section failed.
+
+### 7.4 PowerShell versus native APIs
+
+| | Structured PowerShell (recommended) | `ctypes` + `iphlpapi` (`GetAdaptersAddresses`, `GetIpForwardTable2`, `GetBestRoute2`) |
+|---|---|---|
+| Dependencies | Windows PowerShell and its NetTCPIP, NetAdapter, DnsClient and CIM cmdlets. **[Assumption]** Present by default on Windows 10/11, as `local_subnet.py` already assumes | Standard library only |
+| Precedent | `local_subnet.py` | None in repository |
+| Code size and review | Small: two scripts and a JSON parser | Large: hand-written structures (`SOCKADDR_INET`, `MIB_IPFORWARD_ROW2`, linked `IP_ADAPTER_ADDRESSES`), table freeing, 32/64-bit layout care |
+| Testing | Fake runner returns JSON bytes | Fake function layer needed; structure layout bugs surface only on Windows |
+| Restricted environments | **[Official]** "PowerShell automatically runs in ConstrainedLanguage mode when it's running under a system application control policy" (AppLocker, WDAC). Cmdlets still run, but some .NET access does not; failures degrade to `PARTIAL` or `UNAVAILABLE` | Not affected by PowerShell policy |
+| Latency | Process start per invocation (two per run); not measured | In-process |
+| Frozen-executable fit | Unaffected by bundling, but depends on the OS's PowerShell | Better self-contained fit |
+
+The collector depends only on the `runner` signature and the JSON contract, so a native backend can later replace `powershell_reader.py` behind the same parser input without changing models, view or renderers.
+
+### 7.5 Application flow
+
+```python
+subnets = self._parse_subnets(args.subnet)
+target_source = TargetSource.OPERATOR if subnets else TargetSource.AUTO_DETECTED
+# ... existing auto-detection unchanged ...
+
+scanner_context = None
+if args.scanner_context:                       # P1
+    scanner_context = collect_scanner_context(subnets, target_source=target_source)
+    for line in render_scanner_context_console(ScannerContextView.from_snapshot(scanner_context)):
+        print(line)
+
+# ... providers, discovery, classification, resolvers unchanged ...
+
+run_metadata = RunMetadata(
+    generated_at=datetime.now(), scan_profile=scan_profile,
+    customer_name=project.customer_name, device_count=before_save_count,
+    scan_targets=tuple(subnets), target_source=target_source,
+    scanner_context=scanner_context,
+)
+```
+
+`Project(...)` is constructed exactly as today. Scanner context is not attached to it.
+
+### 7.6 Presentation
+
+Both renderers take a `ScannerContextView`. The console prints a compact form at collection time. `report.md` gets the full section. Neither re-reads anything.
+
+Required wording in both:
+
+- heading names the subject: "Scanner Network Context (this computer only)";
+- preamble: collected between `<start>` and `<end>` on this computer's clock, before discovery; configured settings and the routes Windows selected for named addresses; "does not show that any target was reached; see the discovery results for that";
+- every route statement uses "configured" or "Windows selected, for <address>";
+- matched-route lists carry "listed in address order, not preference order";
+- a closing "What this does not show" line: whether any target answered, which gateway other devices use, physical connections, whether the configured gateway is the only router, and configuration changes after collection;
+- section and issue statuses in plain words (Section 8).
+
+Banned phrases, enforced by a test: "reached via", "reachable via", "the gateway for", "network gateway", "topology".
+
+---
+
+## 8. Failure Behavior
+
+`collect_scanner_context` catches every exception (D8). An unexpected exception becomes `INTERNAL_ERROR` with only its type name, status `UNAVAILABLE` if nothing was parsed, otherwise `PARTIAL`. The scan always continues.
+
+| Condition | Snapshot result | Rendered |
+|---|---|---|
+| `sys.platform != "win32"` | `NOT_SUPPORTED`; runner never called; all sections `NOT_ATTEMPTED` | "Not collected: scanner context is supported on Windows only." |
+| `powershell.exe` not found (`FileNotFoundError`) | `UNAVAILABLE`, `POWERSHELL_NOT_FOUND` | "Not collected: Windows PowerShell could not be started." |
+| Timeout (`subprocess.TimeoutExpired`) on configuration | `UNAVAILABLE`, `TIMEOUT`; lookups `NOT_ATTEMPTED` | "Not collected: reading the configuration took longer than 15 seconds." |
+| Non-zero exit or empty stdout (blocked by policy, cmdlet module missing) | `UNAVAILABLE`, `POWERSHELL_FAILED` | "Not collected: PowerShell did not complete (exit code <n>)." |
+| Output not valid JSON, wrong `format` or `version` | `UNAVAILABLE`, `INVALID_OUTPUT` | "Not collected: unexpected output format." |
+| One section `ok: false` | `PARTIAL`; that section `UNAVAILABLE`, `SECTION_FAILED` with type name | Table shown; affected column reads "unavailable" |
+| Field missing or wrong type | `PARTIAL`, `FIELD_INVALID` with subject; field `None` | Cell reads "unknown" |
+| Address or prefix that does not parse | Record dropped, `FIELD_INVALID` | Counted in the issues line |
+| Lookup timeout | Lookups `TIMED_OUT`; configuration kept; `PARTIAL` | "Windows route selection not shown: lookup timed out." |
+| One lookup fails | That lookup `FAILED`, `LOOKUP_FAILED` | "Windows returned no route for <a> (<type>)" |
+| Lookup limit | `NOT_LOOKED_UP_LIMIT`, `LOOKUP_LIMIT` | "<n> parts not looked up (limit 64)." |
+| Part limit | `PART_LIMIT`, `truncated=True` | "Target <t> has more than 256 parts; first 256 shown." |
+
+Statuses are snapshot facts. They never become guessed network facts: a missing gateway because the routes section failed is "unavailable", not "no gateway".
+
+---
+
+## 9. Implementation Sequence
+
+One implementation PR, after plan approval, on a dedicated task branch. Each step is a separate commit with its tests.
+
+### 9.1 Steps
+
+0. **Isolate the machine-reading test.** In `tests/test_identity_pipeline.py`, add `patch("networkmapper.application.detect_local_subnet", return_value=DetectedLocalSubnet(source_address="192.0.2.10", subnet_cidr="192.0.2.0/24"))` to the existing `with patch(...)` block (`:134-146`) and assert it was called once. No other change to the test. After this commit the full suite performs no real local read, so full validation can be run safely.
+1. **Models and partition** (`models.py`, `partition.py`) with `tests/test_scanner_context_partition.py`.
+2. **Parser** (`parsing.py`) with `tests/test_scanner_context_parsing.py`. Pin property names here (Section 5.2).
+3. **Reader and collector** (`powershell_reader.py`, `collector.py`) with `tests/test_scanner_context_collector.py`. Fake runners only.
+4. **View and renderers** (`view.py`, `reporting/scanner_context_rendering.py`) with `tests/test_scanner_context_rendering.py`.
+5. **`RunMetadata` and Markdown section** with updates to `tests/test_report_run.py` and `tests/test_markdown_exporter.py`.
+6. **Application wiring and flag** with updates to `tests/test_application_cli.py`: patch `networkmapper.application.collect_scanner_context` in `_run_application` and at all six ad hoc patch sites, so no test can reach the default runner.
+7. **Boundary guard tests** (Section 9.2, last group).
+8. **Validation** (Section 10.3), then the mandatory implementation report `docs/reports/FEAT-030-Scanner-Network-Context.md` per `docs/reports/README.md`.
+
+Gate G1 (Section 11) is a separate, separately authorized step after Step 8.
+
+### 9.2 Test plan
+
+All fixtures are synthetic: `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24` and `2001:db8::/32`, placeholder aliases such as `Ethernet` and `Corporate VPN`. No fixture is derived from a real machine.
+
+**`tests/test_scanner_context_partition.py`**
+1. On-link /24 with a default route: one part, matched set `{on-link, default}`.
+2. Own address inside the target: three parts, middle part `own_address=True`, representative `None`.
+3. More-specific /25 route: two parts, different matched sets.
+4. Nested /25 inside /24 inside default: correct sets per part.
+5. No matching route: one part, empty set.
+6. Two default routes: both in every part's set, ordered by Section 4.7 key.
+7. `LOCAL_HOST` and `DIRECTED_BROADCAST` routes are not boundaries.
+8. `/31`, `/32` and own-/32 targets.
+9. Loopback target: representative `None`.
+10. 300-part synthetic table: 256 parts, `truncated=True`.
+11. Representative skips network, broadcast, own and loopback addresses.
+12. 200 random shuffles of routes and own addresses produce identical partitions.
+13. Integer comparison: `192.0.2.100` sorts after `192.0.2.20`.
+
+**`tests/test_scanner_context_parsing.py`**
+1. Full synthetic configuration JSON parses to the expected snapshot fields.
+2. Each section `ok: false` gives `PARTIAL` with that section `UNAVAILABLE`.
+3. Missing property, wrong type and unparseable address each produce `FIELD_INVALID` and `None` or a dropped record, never a default value.
+4. Exact duplicate records collapse with one `RECORD_DUPLICATE`; conflicting same-index interfaces give `INCONSISTENT_SNAPSHOT`.
+5. DNS server order is preserved exactly, including a repeated server.
+6. Unknown `format` or `version` gives `INVALID_OUTPUT`.
+7. Route roles: one case per role rule.
+8. IPv6 temporary address keeps `suffix_origin="Random"`.
+9. Lookup result referring to an unknown interface gives `INCONSISTENT_SNAPSHOT`.
+10. No parsed string field contains anything outside the allow-list (no `MacAddress`, no description key accepted).
+
+**`tests/test_scanner_context_collector.py`**
+1. Non-Windows `platform` returns `NOT_SUPPORTED` and the runner is never called.
+2. Runner raising `FileNotFoundError`, `subprocess.TimeoutExpired`, `OSError`, and an arbitrary `RuntimeError`: correct status and issue; `collect_scanner_context` never raises.
+3. Non-zero exit and empty output: `POWERSHELL_FAILED`.
+4. Lookup script contains only the representative literals; a non-`IPv4Address` argument to `build_lookup_script` raises `TypeError`.
+5. More than 64 representatives: exactly 64 looked up, the rest `NOT_LOOKED_UP_LIMIT`.
+6. Lookup invocation timeout keeps configuration, `PARTIAL`.
+7. Routes section failed: lookup runner not called.
+8. `started_at` and `completed_at` come from the injected clock, in order.
+9. Replacement character in output gives `ENCODING_LOSSY`.
+10. Issue `detail` values never contain runner stdout or stderr text (sentinel string test).
+
+**`tests/test_scanner_context_rendering.py`**
+1. Synthetic scenario S1 (Section 12.1) renders the expected Markdown and console lines exactly.
+2. Both renderers take one view built from one snapshot; the test passes the same object and asserts no reader is imported by the rendering module.
+3. Banned phrases (Section 7.6) never appear for any scenario in Section 12.
+4. "Listed in address order, not preference order" appears wherever matched routes are listed.
+5. Every failure row in Section 8 renders its stated sentence.
+6. Effective metric shown only when both metrics are present; otherwise "unknown".
+7. Temporary IPv6 addresses are counted, not shown (P5 default).
+
+**Updates to existing tests**
+
+| File | Change |
+|---|---|
+| `tests/test_report_run.py` | New fields default to empty or `None`; directory name unchanged with them set |
+| `tests/test_markdown_exporter.py` | No `scanner_context`: output byte-identical to baseline output for the same input. With a snapshot: section placed after Run Metadata. Scan-target lines appear only when `scan_targets` is non-empty |
+| `tests/test_application_cli.py` | Collector patched everywhere (Step 6). Flag absent: collector not called. Flag present: called once with the resolved subnets and `target_source`, before `DiscoveryEngine.discover`; snapshot reaches `MarkdownExporter` through `run_metadata`; console block printed; an `UNAVAILABLE` snapshot does not stop the run; `Project` construction is unchanged |
+| `tests/test_identity_pipeline.py` | Step 0 only |
+
+**Boundary guard tests** (in `tests/test_scanner_context_collector.py`)
+1. No module under `networkmapper/observations/`, `identity/`, `relationships/`, `project/`, or the three non-Markdown exporters imports `networkmapper.scanner_context`.
+2. `networkmapper/reporting/scanner_context_rendering.py` and `scanner_context/view.py` do not import `powershell_reader` or `collector`.
+3. Only `powershell_reader.py` references `subprocess` within `networkmapper/scanner_context/`.
+4. `ObservationJsonExporter` output for a project is byte-identical whether or not the run's `RunMetadata` carries a snapshot.
+
+`STANDARD_REGRESSION_TESTS` in `devtools/validate.py` is unchanged.
+
+---
+
+## 10. Compatibility, Replay and Validation
+
+### 10.1 Compatibility
+
+| # | Item | Effect |
+|---|---|---|
+| C1 | Default run under P1 (no flag) | No collection; no new console output |
+| C2 | Scan targets in Run Metadata (D11) | `report.md` gains two lines in Run Metadata on every run. Existing tests that construct `RunMetadata` without targets see no change. This is a visible report change for default runs; the reviewer or owner may scope it under the flag instead |
+| C3 | `RunMetadata` | Additive optional fields; existing constructors and `build_report_run_paths` unchanged |
+| C4 | `MarkdownExporter.export` | Signature unchanged |
+| C5 | `observations.json`, replay, `.nmproj`, CSVs, workbench | Byte-for-byte unchanged |
+| C6 | `source_run` | Unchanged, still per `discover()` call |
+| C7 | `detect_local_subnet()` | Unchanged, including its UDP `connect()` technique |
+| C8 | Benchmarks | Unaffected; they do not run `Application` |
+| C9 | Run duration with the flag | Up to two PowerShell invocations before discovery, each bounded at 15 s |
+
+### 10.2 What replay does and does not verify
+
+`python -m devtools replay-observations <run_dir>` replays `observations.json` through the resolvers and compares the result with `relationships.csv` (PLAN-029 §7). It does **not** read `report.md`, so it verifies nothing about scanner context. Scanner context is not replayable: it cannot be regenerated after the run, and nothing in the run directory other than `report.md` records it. Because no resolver consumes it, its absence from replay does not weaken any existing determinism or replay guarantee.
+
+### 10.3 Validation for the future implementation
+
+1. Targeted: `python -m pytest tests/test_scanner_context_partition.py tests/test_scanner_context_parsing.py tests/test_scanner_context_collector.py tests/test_scanner_context_rendering.py tests/test_report_run.py tests/test_markdown_exporter.py tests/test_application_cli.py tests/test_identity_pipeline.py -q`.
+2. Before the full suite, confirm Step 0 is in place: `tests/test_identity_pipeline.py` patches `detect_local_subnet`, and every `Application().run()` call site in `tests/` patches `collect_scanner_context` (a `git grep` check recorded in the implementation report).
+3. Full: `python -m devtools validate --all`. All existing tests plus new ones pass; benchmarks PASS.
+4. `git diff --stat <base> -- networkmapper/observations networkmapper/identity networkmapper/relationships networkmapper/project networkmapper/discovery devtools` is empty.
+5. No real snapshot in any committed file.
+
+### 10.4 Validation for this plan (performed)
+
+Static only: plan-only diff, Markdown link targets resolve, cited line ranges spot-checked at the baseline, sort keys reviewed for totality, and all examples use documentation ranges. The test suite was **not** run for this plan: the diff contains no code, and the full suite still contains the unpatched machine-reading test (Section 2). No execution result is claimed.
+
+---
+
+## 11. Gate G1: No-Traffic and Non-Elevated Verification (proposed, not executed)
+
+No-traffic and non-elevated operation are **required design properties, not verified properties**. The consulted Microsoft pages for `Find-NetRoute`, `Get-NetIPInterface`, `Get-DnsClientServerAddress`, `Get-NetAdapter` and `Win32_NetworkAdapterConfiguration` say nothing about elevation or traffic. **[Gate]** The capability is not accepted, and P1's default stays opt-in, until G1 passes.
+
+**Execution requires a separate, explicit Myles authorization** that names the machine. This plan does not authorize it, and nothing below was run.
+
+**Setup.** A non-production Windows 10/11 virtual machine owned for testing, on an isolated virtual network with documentation-range addressing; a standard (non-administrator) local account; the implementation build. No Nmap scan is run. Capture happens on the hypervisor side of the virtual switch, so nothing is installed in the VM.
+
+**Procedure.**
+1. As the standard user, confirm the token is not elevated (`whoami /groups`).
+2. Read the VM's neighbor cache (before).
+3. Start capture. Control window: 60 s idle.
+4. Call `collect_scanner_context` from a Python prompt with targets chosen to exercise: an on-link address absent from the neighbor cache, an address routed via the default gateway, a more-specific route, the VM's own address, and (in a second configuration without a default route) a no-route address.
+5. Second 60 s idle window. Stop capture. Read the neighbor cache (after).
+
+**Pass criteria (all required).**
+- No ARP request, IPv6 neighbor solicitation, DNS query, ICMP packet, or any packet to a lookup address from the VM during collection that does not also appear in the control windows.
+- No new neighbor-cache entry, in any state, for any lookup address.
+- Every section `COLLECTED`, status `COMPLETE`, as the standard user, with no UAC prompt and no access-denied issue.
+- Snapshot field shapes match the parser (property names confirmed, Section 5.2).
+
+**Fail handling.** Any failure stops acceptance. Results are reported as pass/fail with counts only, without real identifiers, in a separate VER report. A traffic failure attributed to `Find-NetRoute` leads to a design revision (for example, dropping lookups and keeping only the configured-route partition), not to a workaround.
+
+**Recommended order.** G1 runs on the implementation branch build, before the owner decides on integration into `main`.
+
+Not covered by G1 unless separately authorized: Constrained Language Mode under AppLocker or WDAC, non-English locales, and physical-hardware variants. These degrade to the statuses in Section 8 by design, tested with fakes.
+
+---
+
+## 12. Synthetic Scenarios
+
+### 12.1 S1: split target, own address, VPN (rendered Markdown)
+
+Input: Ethernet (index 12, ifType 6, IPv4 metric 25, DHCP enabled, `192.0.2.57/24`, DNS `192.0.2.10`, `192.0.2.11`, DHCP server `192.0.2.10`). Corporate VPN (index 31, ifType 131, IPv4 metric 5, DHCP disabled, `198.51.100.14/32`, DNS `198.51.100.53`). Routes: `0.0.0.0/0` via `192.0.2.1` on 12 (metric 0); `192.0.2.0/24` on-link on 12 (metric 256); `192.0.2.57/32` on-link on 12 (local host); `192.0.2.255/32` on-link on 12 (directed broadcast); `203.0.113.128/25` via `198.51.100.1` on 31 (metric 0). Targets (operator): `192.0.2.0/24`, `203.0.113.0/24`.
+
+```text
+# Scanner Network Context (this computer only)
+
+Collected 2026-12-01 09:14:03 to 09:14:05 (this computer's clock), before discovery.
+These are this computer's configured settings and the routes Windows selected for
+the named addresses. They do not show that any target was reached; see the
+discovery results for that. Interface names may be user-chosen.
+Status: complete.
+
+## Interfaces
+
+| Interface | Type | IPv4 state | IPv4 address | IPv4 metric | DHCP | DHCP server | DNS servers (in order) |
+|---|---|---|---|---:|---|---|---|
+| Ethernet | Ethernet | Connected | 192.0.2.57/24 | 25 | Enabled | 192.0.2.10 | 192.0.2.10, 192.0.2.11 |
+| Corporate VPN | Tunnel | Connected | 198.51.100.14/32 | 5 | Disabled | — | 198.51.100.53 |
+
+1 other interface not shown: loopback, not referenced.
+
+## Configured default gateways
+
+| Gateway | Interface | Route metric | Interface metric | Sum |
+|---|---|---:|---:|---:|
+| 192.0.2.1 | Ethernet | 0 | 25 | 25 |
+
+## Scan targets and configured routes
+
+Matched routes are listed in address order, not preference order.
+
+| Target | Part | Configured routes matching every address in the part | Windows selected, for one address |
+|---|---|---|---|
+| 192.0.2.0/24 | 192.0.2.0 – 192.0.2.56 (57) | 0.0.0.0/0 via 192.0.2.1 (Ethernet); 192.0.2.0/24 on-link (Ethernet) | for 192.0.2.1: on-link, Ethernet, from 192.0.2.57 |
+| 192.0.2.0/24 | 192.0.2.57 (1) | this computer's own address | — |
+| 192.0.2.0/24 | 192.0.2.58 – 192.0.2.255 (198) | 0.0.0.0/0 via 192.0.2.1 (Ethernet); 192.0.2.0/24 on-link (Ethernet) | for 192.0.2.58: on-link, Ethernet, from 192.0.2.57 |
+| 203.0.113.0/24 | 203.0.113.0 – 203.0.113.127 (128) | 0.0.0.0/0 via 192.0.2.1 (Ethernet) | for 203.0.113.1: next hop 192.0.2.1, Ethernet, from 192.0.2.57 |
+| 203.0.113.0/24 | 203.0.113.128 – 203.0.113.255 (128) | 0.0.0.0/0 via 192.0.2.1 (Ethernet); 203.0.113.128/25 via 198.51.100.1 (Corporate VPN) | for 203.0.113.128: next hop 198.51.100.1, Corporate VPN, from 198.51.100.14 |
+
+Target 203.0.113.0/24 is split into 2 parts with different configured routes.
+
+What this does not show: whether any target answered, which gateway other devices
+use, how devices are physically connected, whether 192.0.2.1 is the only router,
+or configuration changes after 09:14:05.
+```
+
+### 12.2 Further cases (each a rendering test)
+
+| # | Scenario | Expected result |
+|---|---|---|
+| S2 | No default route; target `203.0.113.0/24` not covered | One part, "No configured route matches this part"; lookup for `203.0.113.1` either `FAILED` ("Windows returned no route for 203.0.113.1 (<type>)") or `FOUND`, rendered as returned |
+| S3 | Two default routes: Wi-Fi via `192.0.2.1` (interface metric 35) and Ethernet via `198.51.100.1` (interface metric 25) | Both gateway rows with route metric, interface metric and sum; no "preferred" wording; selection shown per named address only |
+| S4 | `powershell.exe` missing | "Not collected: Windows PowerShell could not be started." Scan continues |
+| S5 | DNS section `ok: false` | Status partial; DNS column "unavailable"; rest shown |
+| S6 | Non-Windows | "Not collected: scanner context is supported on Windows only." |
+| S7 | Target `192.0.2.57/32` equal to own address | One own-address part; no lookup |
+| S8 | Target `127.0.0.0/8` | Loopback part; no lookup |
+| S9 | 70 representatives | 64 lookups; "6 parts not looked up (limit 64)" |
+| S10 | Lookup names interface 40, absent from interfaces | `INCONSISTENT_SNAPSHOT`; "Configuration may have changed during collection" |
+| S11 | Auto-detected target | Run Metadata "Target Source: auto-detected"; scanner-context preamble unchanged |
+| S12 | IPv6 temporary address present | "1 temporary IPv6 address not shown" (P5 default) |
+
+---
+
+## 13. Risks
+
+| # | Risk | Mitigation |
+|---|---|---|
+| R1 | Readers over-read scanner facts as network facts or reachability | Fixed wording, banned-phrase test, "does not show" line (Section 7.6) |
+| R2 | `Find-NetRoute` or another cmdlet sends traffic or needs elevation | Gate G1 before acceptance; P1 opt-in until then; design fallback to partition-only |
+| R3 | Property names or shapes differ from this plan | Pinned against Microsoft class docs in Step 2; strict parser with field-level issues; confirmed in G1 |
+| R4 | PowerShell blocked or constrained | Fail-soft statuses; scan unaffected |
+| R5 | A test reaches the real collector | Collector patched at every `Application.run()` site; Step 0 fixes the known gap; guard tests; implementation report records the check |
+| R6 | Privacy: technician's configuration in a report that is later shared | P2–P6 proposals, projection-based allow-list, preamble disclosure, `output/` is gitignored, no customer-facing use without a new decision |
+| R7 | Configuration changes mid-collection or mid-scan | `INCONSISTENT_SNAPSHOT` detection during collection; disclosed limitation for the scan |
+| R8 | Added start-up delay | Two bounded invocations; opt-in by default |
+| R9 | Partition assumption (same matched routes, same selection) is wrong in some Windows configuration | Output never extends a lookup beyond its named address |
+| R10 | Mistaken as progress on portable packaging | Stated in Section 1.2; Nmap/Npcap remain separate (ARCH-030 §5.1) |
+
+---
+
+## 14. Open Decisions
+
+**Owner (Myles):**
+1. P1–P6 (Section 3.2).
+2. Whether scan targets are recorded on every run (D11, C2) or only with `--scanner-context`.
+3. Authorization, machine and timing for Gate G1, and whether G1 must pass before integration into `main` (recommended).
+4. Later and outside this plan: neighbor-cache consistency (ARCH-030 C2), a second snapshot after discovery, relating discovered devices to parts, and any promotion of scanner facts into observations (ADR question).
+
+**Reviewer may adjust without owner decision:** D2–D13, limits, module names, rendering layout.
+
+---
+
+## 15. Sources
+
+Accessed 2026-12-01.
+
+**Repository** (baseline `91eb3b0`): `networkmapper/application.py`, `networkmapper/discovery/local_subnet.py`, `networkmapper/discovery/nmap_provider.py`, `networkmapper/reporting/report_run.py`, `networkmapper/exporters/markdown_exporter.py`, `tests/test_application_cli.py`, `tests/test_identity_pipeline.py`, `devtools/__main__.py`, `devtools/validate.py`, [PLAN-029](PLAN-029-Observation-JSON-Export.md), [ARCH-030](../reports/ARCH-030-Portable-Network-Evidence-Without-SNMP.md).
+
+**Microsoft**
+- Find-NetRoute: https://learn.microsoft.com/en-us/powershell/module/nettcpip/find-netroute
+- Get-NetIPInterface: https://learn.microsoft.com/en-us/powershell/module/nettcpip/get-netipinterface
+- Get-NetRoute (accessed 2026-11-30 for ARCH-030; not re-read for this plan): https://learn.microsoft.com/en-us/powershell/module/nettcpip/get-netroute
+- Get-NetAdapter: https://learn.microsoft.com/en-us/powershell/module/netadapter/get-netadapter
+- Get-DnsClientServerAddress: https://learn.microsoft.com/en-us/powershell/module/dnsclient/get-dnsclientserveraddress
+- Win32_NetworkAdapterConfiguration: https://learn.microsoft.com/en-us/windows/win32/cimwin32prov/win32-networkadapterconfiguration
+- ConvertTo-Json (5.1): https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/convertto-json?view=powershell-5.1
+- about_Execution_Policies (5.1): https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_execution_policies?view=powershell-5.1
+- about_Language_Modes (5.1): https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_language_modes?view=powershell-5.1
+- Interface metric (accessed 2026-12-01 for ARCH-030): https://learn.microsoft.com/en-us/windows-server/networking/technologies/network-subsystem/net-sub-interface-metric
+- GetAdaptersAddresses, GetIpForwardTable2, GetBestRoute2: as cited in ARCH-030 §12
+
+---
+
+## 16. Sanitization
+
+All addresses are from documentation ranges (RFC 5737 IPv4, RFC 3849 IPv6) or loopback. Interface names are placeholders. No real machine configuration was read for this plan, and no credentials, customer evidence or real identifiers appear.
