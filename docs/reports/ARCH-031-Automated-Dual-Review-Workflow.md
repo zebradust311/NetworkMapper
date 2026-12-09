@@ -13,7 +13,14 @@ ADR Required: No. This investigation concerns engineering process (how changes a
 Recommended Next Sprint:
 PLAN-031 – Automated Dual-Review GitHub Workflow, Phase 1 (PR review automation), subject to the owner decisions in Section 12.
 
-Coordination: GitHub issue #7. The investigation was reported and revised as issue comments (Section 11). This report consolidates their final, reviewed state. It introduces no recommendation that was not reviewed on the issue.
+Coordination: GitHub issue #7. The investigation was reported and revised as issue comments (Section 11). This report consolidates their final, reviewed state.
+
+Revision 2 (2026-12-09): corrected in response to the independent review of PR #8 at `3f237fe` (PR #8, comment 7556709005).
+- **R1:** validation is executed by a `main`-defined workflow, so PR-modified workflow files are never a source of results. The contradictory blob-equality rule is removed.
+- **R2:** the gate is invalidated at the start of every context change, and results are bound to a context identity.
+- **R3:** a deterministic screen runs before Claude receives PR content. The push and Codex disclosure boundaries are stated.
+
+These corrections change Sections 1, 8.1–8.5, 10, 11, 13 and 14. The detailed design is in PLAN-031 Revision 2.
 
 Baseline: `main` @ `91eb3b01377942fa55e7374b68cdda494e2f5ef4`. All file and line references are to that commit.
 
@@ -40,8 +47,13 @@ Live repository settings were read through the GitHub API on 2026-12-07 with the
   - **No additional paid AI APIs.** Myles said "I'm not trying to pay for more APIs" (transcribed by ChatGPT, 2026-12-07).
   - **Supervised VS Code implementation.** Myles said "VS code will be done in my presence" (transcribed by Claude, 2026-12-07).
 - **[Proposal] Recommended architecture**, Phase 1 = **PR review automation** (Section 8):
-  1. **Untrusted validation:** a `pull_request` workflow with no secrets.
-  2. **Trusted stage:** started by `workflow_run`, from default-branch definitions, never executing PR content. It runs the AI reviews and computes one final **`merge-gate`** check.
+  1. **One `main`-defined workflow** (`pull_request_target`, `workflow_dispatch`, `workflow_run`) does all of the following:
+     - invalidates `merge-gate` at the start of every context change;
+     - screens content before any AI sees it;
+     - runs validation on the PR head in a job with no secrets, no OIDC and no cache;
+     - runs the AI reviews;
+     - computes one final **`merge-gate`** check, bound to the evaluated context.
+  2. **Validation is authenticated by the workflow's definition.** PR-modified workflow files never run.
   3. **Check publisher:** a dedicated GitHub App, whose private key is reachable only from `main`, publishes `merge-gate` on the PR head SHA.
   4. **Ruleset:** requires `merge-gate` from that App, plus **code-owner approval** of the latest push on every PR.
   5. **Reviewers:** Claude reviews through `claude-code-action` with Myles's subscription token, posting as the Claude GitHub App bot. Codex reviews through its built-in automatic code review, posting as `chatgpt-codex-connector[bot]`. Both are advisory.
@@ -179,61 +191,63 @@ These remain policy-only while their condition holds:
 ### 8.1 Event flow
 
 ```text
-PR opened / synchronize / reopened / ready_for_review / edited
-        │
-        ▼
-Stage U: untrusted validation  (pull_request; PR-head definitions; no secrets reachable)
-        │  python -m devtools validate --all
-        ▼  (workflow completes)
-Stage T: trusted review and gate  (workflow_run; default-branch definitions; never runs PR content)
-   ├── CL1 Claude implementation check ── review comment (Claude App bot)
-   ├── read OA1 Codex review state ─────── review (Codex bot, independently triggered)
-   └── merge-gate (always runs) ─────────── check run on PR head SHA (publisher App)
+PR opened / synchronize / reopened / ready_for_review / converted_to_draft / edited
+Issue edited, comment created/edited/deleted  ──(freshness.yml → workflow_dispatch)──┐
+Review submitted  ──(review-relay → workflow_run, Phase 1c)──────────────────────────┤
+        │                                                                            │
+        ▼                                                                            ▼
+review-gate.yml   (pull_request_target / workflow_dispatch / workflow_run: ALL main-defined)
+   1. invalidate ── compute context identity; publish merge-gate PENDING (publisher App)
+   2. screen ────── deterministic content and eligibility checks (no PR code, API data)
+   3. validate ──── checkout PR head; python -m devtools validate --all
+                    (no environment, no secrets, no OIDC, read-only token, no cache)
+   4. CL1 ───────── only if screen passed; review comment (Claude App bot)
+   5. codex-state ─ read OA1 review (Codex bot, triggered by its own integration)
+   6. owner-disposition (owner-gate environment, when required; bound to context)
+   7. merge-gate ── final context recheck + ordering guard; publish result (publisher App)
         │
         ▼
 Ruleset: merge-gate from publisher App  +  code-owner approval of latest push
         │
         ▼
-Myles: approval, explicit dispositions (owner gate), merge
-
-Issue edited / comment created, edited or deleted
-        │
-        ▼
-Stage F: freshness  (issues / issue_comment; default-branch; deterministic; no AI)
-        └── recompute the issue fingerprint; set merge-gate pending and re-evaluate on linked PRs
+Myles: approval, explicit dispositions, merge
 ```
 
-### 8.2 Stage separation
+### 8.2 Trust boundary
 
-| Stage | Trigger | Definitions from | Secrets | Executes PR content |
-|---|---|---|---|---|
-| U | `pull_request` | PR head | None reachable: all secrets are environment secrets restricted to `main` | Yes (tests) |
-| T | `workflow_run` on Stage U completion | Default branch | Claude subscription token; publisher App key | **Never.** No PR checkout, install, hook or script, and no model-chosen shell. The diff and files come through the API as data |
-| F | `issues`, `issue_comment` | Default branch | Publisher App key | No |
+- **One workflow defined on `main`.** All trusted evaluation, including validation, runs in `review-gate.yml`, triggered only by events that execute the **default-branch definition**. A PR therefore cannot change what runs, remove a trigger, or forge a job result.
+- **PR code runs in exactly one job, `validate`.** That job names no environment, so no environment secret is released to it. It has a read-only token and no OIDC, and it uses no Actions cache.
+- **Secrets:** the repository holds no repository-level secrets. The Claude subscription token and the publisher App key are environment secrets restricted to `main`, released only to the jobs that name those environments.
+- **No cache restores:** no workflow restores an Actions cache, so cache entries written from the base-branch context cannot poison later runs.
+- **Forks:** every job after `invalidate` is skipped for fork PRs, because `pull_request_target` would otherwise run base-context jobs for them.
 
-Validation stays in Stage U. Running PR code under a default-branch trigger would expose default-branch caches and context to it (cache poisoning).
+Revision 1 kept validation in a PR-defined `pull_request` stage to avoid base-context caches. The PR #8 review showed that this makes the validation result unauthenticated (R1), and that PR-defined triggers can be removed by the PR itself (R2). Revision 2 accepts the `pull_request_target` hazard **only** under the boundary rules above, each of which is a PLAN-031 verification item (V2, V17).
 
 ### 8.3 `merge-gate`
 
-`merge-gate` runs on every evaluation and is never skipped. It is published by the publisher App on the PR head SHA. It fails unless all of the following hold:
+`merge-gate` is published only by the publisher App, on the PR head SHA. It is set pending at the start of every run and finalized at the end. It fails unless all of the following hold:
 
-- **Validation provenance:** a Stage U run with workflow path `.github/workflows/ci.yml` whose file blob equals `main`'s, event `pull_request`, head repository equal to this repository, and `head_sha` equal to the PR head. Its status must be `completed` with conclusion exactly `success`. Anything else (failure, cancelled, skipped, timed out, missing) fails.
-- **Policy checks (formerly "guard"):** the PR body links an issue; the PR is not a draft; no files under `scans/`, `output/` or `logs/`; no `.env*` files; no evidence-shaped files outside `benchmarks/`.
-- **Owner disposition:** obtained through the `owner-gate` environment for that run whenever one is required. That is the case when gated paths change (`.github/**`, `AGENTS.md`, `ENGINEERING.md`, `docs/process/**`, `docs/ADR.md`, `ROADMAP.md`, `requirements.txt`), when a reviewer raises an owner-decision flag, when a reviewer is unavailable or stale, or when the issue context changed after review.
+- **Validation:** the same run's `validate` job concluded `success`. An owner disposition never substitutes for this.
+- **Screen:** the same run's `screen` job passed. When it fails, CL1 is withheld.
+- **Owner disposition:** obtained through the `owner-gate` environment, bound to the run's context identity, whenever one is required. That is the case when trust-root paths change (workflows, review configuration, gate logic, `CODEOWNERS`), which approves the enforcement change rather than authenticating validation; when other gated paths change (`AGENTS.md`, `ENGINEERING.md`, `docs/process/**`, `docs/ADR.md`, `ROADMAP.md`, `requirements.txt`); when CL1 raises an owner-decision flag; or when a reviewer is unavailable or stale.
+- **Context:** live context identity equals the run's at the final recheck, and no newer run exists.
 
-The gate's output lists every input it evaluated, with the SHA and issue fingerprint.
+Bootstrap of the first installation, and later changes to the trust root, follow owner-approved procedures (PLAN-031 §6.1–6.2).
 
 ### 8.4 Reviewer context
 
-- **Rules come from the base.** CL1 reads governing documents from a checkout of the **default branch**, through a versioned context manifest, plus the linked issue and any ADR, ARCH or PLAN it names. The PR diff and issue text are untrusted data.
-- **Output format.** Output follows one schema: severity (blocking or advisory), category, location or requirement, evidence, recommended action, and an owner-decision flag.
-- **Codex.** OA1 follows `## Code Review Rules` in `AGENTS.md`. Codex is triggered by its own integration, not by this workflow.
+- **Rules come from the base.** CL1 reads governing documents from a checkout of the **default branch**, through a versioned context manifest that never includes the unaudited tracked artifacts. It also reads the linked issue, any ADR, ARCH or PLAN the issue names, and the **screened** PR diff. PR and issue text are untrusted data.
+- **CL1 output format.** One schema: severity (blocking or advisory), category, location or requirement, evidence, recommended action, and an owner-decision flag.
+- **Codex.** OA1 follows `## Code Review Rules` in `AGENTS.md` and uses its native format, which is not bound by the CL1 schema. It is triggered by its own integration, not by this workflow, and **receives content this workflow has not screened**.
 
-### 8.5 Freshness
+### 8.5 Freshness and context binding
 
-- **New commit:** no `merge-gate` exists for the new SHA, so merging is blocked until the chain completes.
-- **Changed issue context:** a fingerprint covers the issue body and the current text of every comment **except** those authored by identified automated publishers (the publisher App, the Claude App bot, the Codex bot). A change sets `merge-gate` back to pending. Bursts are debounced per issue, and the gate rechecks the fingerprint just before publishing.
-- **Residual race:** an issue change can land seconds before a merge. Accepting or rejecting that risk is **Myles's decision** (Section 12).
+- **Context identity.** A hash of the PR's number, head SHA, base ref, title, body and draft state; the single linked issue and its fingerprint; and the `main` revision that supplied definitions and governing documents.
+  - The fingerprint covers the issue body and the current text of every comment **except** those authored by identified automated publishers (the publisher App, the Claude App bot, the Codex bot).
+  - Cached CL1 reviews and owner dispositions are valid only for the context they were produced in.
+- **Invalidation at the start.** Every context change starts a run whose first job sets `merge-gate` pending for the new context. That includes a new commit, a PR edit such as relinking a different issue, an issue change, and a submitted review.
+- **Ordering.** Before publishing, `merge-gate` recomputes the context and aborts if it changed or if a newer run exists. An older run therefore cannot restore success.
+- **Residual windows:** between a context change and its invalidation job starting, and between the final recheck and the write (seconds). Accepting or rejecting them is **Myles's decision** (Section 12).
 
 ### 8.6 Identities
 
@@ -256,7 +270,7 @@ The gate's output lists every input it evaluated, with the SHA and issue fingerp
 
 - Comments made with `GITHUB_TOKEN` do not trigger workflows. Comments from the ChatGPT connector do, because they are posted as the owner.
 - Mention-triggered bots also react to their name inside code formatting. On issue #7, Codex replied to two Claude comments that named it inside backticks.
-- Phase 1 therefore omits comment-triggered AI entirely. Stage F is deterministic and publishes only check runs. Agents write bot mentions in words, never in `@` form.
+- Phase 1 therefore omits comment-triggered AI entirely. `freshness.yml` is deterministic and only dispatches `main`-defined runs. `review-gate.yml` publishes check runs, and only the CL1 job comments. Agents write bot mentions in words, never in `@` form.
 
 ## 9. Owner Permission Gates
 
@@ -279,6 +293,7 @@ Every merge also requires code-owner approval (Section 8.7).
 2. **No machine-readable AI verdict.** Neither subscription path documents publishing a check or status. AI output is review comments. Only `merge-gate` is required.
 3. **Architectural coverage.** OA1 reports P0/P1 only and does not read issues. Issue and PLAN reviews remain manual (OA3) unless OA2 is verified.
 4. **Owner's usage allowance.** CL1 uses the owner's interactive Claude allowance, the same one VS Code sessions use.
+5. **No pre-screening for Codex.** The native integration receives content outside this workflow. Only CL1's input is screened.
 
 **Not a gap:** unattended local implementation. VS Code work is supervised [Owner].
 
@@ -292,6 +307,7 @@ Every merge also requires code-owner approval (Section 8.7).
 | Revision 3, 7498276323 | Owner constraint 7498019895 (no paid APIs) → CL1 and OA1 |
 | Owner statement, 7498478453 | Supervised VS Code. Comment-triggered automation removed from Phase 1 |
 | ChatGPT 7497076635 and 7498734049 | No blocking objection to a docs-only report and PLAN. Conditions carried into PLAN-031 |
+| ARCH-031 / PLAN-031 Revision 2 (PR #8) | ChatGPT, PR #8 comment 7556709005, at `3f237fe`. **R1:** contradictory trust rule for workflow changes → `main`-defined validation, plus bootstrap and trust-root procedures. **R2:** stale same-SHA success → start-of-run invalidation, context binding and an ordering guard. **R3:** screening came after AI disclosure → screen before CL1, with the push and Codex boundaries stated |
 
 ## 12. Open Decisions
 
@@ -302,7 +318,8 @@ These are carried into PLAN-031 as owner proposals:
 - **Bypass:** whether owner-authored PRs get an admin bypass.
 - **Merge click:** who performs the merge after approval.
 - **Missing reviews:** the owner's disposition when a review is missing.
-- **Residual race:** acceptance or rejection of the issue-change race.
+- **Residual windows:** acceptance or rejection of the asynchronous invalidation and publication windows (Section 8.5).
+- **Bootstrap and trust-root changes:** the procedures for first installation and for changes to enforcement itself.
 - **Governance amendments:** C1, C2 and C3, and the GitHub sync preflight.
 - **Codex rules:** an `AGENTS.md` `## Code Review Rules` section.
 
@@ -311,7 +328,8 @@ Confirming plan eligibility and documented restrictions for CL1 and OA1 is a **v
 ## 13. Risks
 
 - **Prompt injection.** PR diffs and issue text reach models that can comment. Mitigations: minimal tokens, no merge or approval capability, rules from `main`, and a structured output schema.
-- **Public disclosure.** Reviews are public, and diffs reach Anthropic and OpenAI. Mitigations: policy checks in `merge-gate`, and push protection. The tracked generated artifacts are unaudited [Q].
+- **Public disclosure.** Pushed content is public before any check runs. Reviews are public. CL1 receives only screened diffs. Codex receives PR and repository content through its own integration, **unscreened**. Push protection's secret scanning runs before content reaches GitHub. The tracked generated artifacts are unaudited [Q], so their audit precedes enabling Codex (PLAN-031 T2). The merge gate prevents integration, not disclosure.
+- **`pull_request_target` hazard.** PR code runs in a base-branch context. This is acceptable only under the Section 8.2 boundary rules (no secrets, OIDC or cache in the PR-code job; no cache restores anywhere; forks excluded), each to be verified.
 - **Personal token.** The subscription token is a credential to the owner's personal account and could be misused if exposed. Mitigation: a `main`-only environment.
 - **Usage and reliability.** Allowances, research-preview features, unpublished caps, and a reported OAuth failure after a plan change (`anthropics/claude-code-action#1281`).
 - **Unpinned dependencies.** CI installs current releases of `python-nmap` and `pysnmp`, which can change results between runs.
@@ -319,7 +337,7 @@ Confirming plan eligibility and documented restrictions for CL1 and OA1 is a **v
 
 ## 14. Assumptions
 
-- **[Official], unverified here:** that rulesets enforce an `integration_id` on required checks for this user-owned repository; that an App-created check on the head SHA satisfies the rule; that environment branch policies withhold secrets from PR refs; and that `claude-code-action` operates under `workflow_run`. Each is a PLAN-031 verification item.
+- **[Official], unverified here:** that rulesets enforce an `integration_id` on required checks for this user-owned repository; that an App-created check on the head SHA satisfies the rule; that environment secrets are released only to jobs naming the environment from a permitted ref; that a `workflow_dispatch` sent with `GITHUB_TOKEN` creates a run; and that `claude-code-action` operates with an explicit PR number under `pull_request_target` or `workflow_dispatch`. Each is a PLAN-031 verification item.
 - **Ruleset "required workflows"** is believed to be available to organization rulesets only, and so to this user-owned repository not at all [Q].
 - **GitHub-hosted runner minutes** for public repositories are assumed free of charge [Q].
 
