@@ -26,6 +26,13 @@ not by calling either resolver manually against a captured Project, which
 would prove only that the resolvers work, not that Application actually
 calls them. Only the network-facing NmapProvider and report/persistence
 I/O are stubbed, the same way test_application_cli.py already stubs them.
+
+The run is also isolated from the host (PLAN-031 T0): an explicit
+documentation-range --subnet (TEST-NET-1, 192.0.2.0/24) is supplied, so
+Application.run() never falls back to local-subnet auto-detection, and
+detect_local_subnet is replaced by a guard that fails the test if it is
+ever called. The real detector would otherwise open a route-lookup socket
+and run PowerShell against this workstation's configuration.
 """
 
 import io
@@ -46,6 +53,18 @@ from networkmapper.observations.provenance import ObservationProvenance
 from networkmapper.relationships.categories import RelationshipCardinality
 from networkmapper.relationships.models import CanonicalRelationship, RelationshipCorroborationState
 from networkmapper.reporting.report_run import ReportRunPaths
+
+# Documentation-range subnet (RFC 5737 TEST-NET-1). _FakeNetworkProvider
+# ignores it; it exists only so Application.run() takes the explicit
+# --subnet path instead of detecting the host's subnet.
+_TEST_SUBNET = "192.0.2.0/24"
+
+
+def _fail_if_called(*_args, **_kwargs):
+    raise AssertionError(
+        "detect_local_subnet() was called: the identity-pipeline test must not "
+        "read the host's network configuration (PLAN-031 T0)."
+    )
 
 
 def _observation(subject: str, property_name: str, value: str, provider: str, method: str) -> IdentityObservation:
@@ -143,7 +162,11 @@ class IdentityPipelineIntegrationTest(unittest.TestCase):
             "networkmapper.application.ProjectSerializer"
         ) as serializer_mock, patch(
             "networkmapper.application.build_report_run_paths", return_value=fake_report_paths
-        ), patch("sys.argv", ["networkmapper"]):
+        ), patch(
+            "networkmapper.application.detect_local_subnet", side_effect=_fail_if_called
+        ) as detect_local_subnet_guard, patch(
+            "sys.argv", ["networkmapper", "--subnet", _TEST_SUBNET]
+        ):
             serializer_mock.save.side_effect = _capture_project
             serializer_mock.load.return_value.network_graph.device_count.return_value = 2
 
@@ -153,6 +176,12 @@ class IdentityPipelineIntegrationTest(unittest.TestCase):
                     Application().run()
             except Exception as exc:  # noqa: BLE001 - validation must surface any exception
                 self.fail(f"Application.run() raised an unexpected exception: {exc!r}")
+
+        # Host isolation (PLAN-031 T0): the run used the explicit
+        # documentation-range subnet and never consulted the host.
+        detect_local_subnet_guard.assert_not_called()
+        self.assertIn(f"Subnet: {_TEST_SUBNET}", stdout.getvalue())
+        self.assertNotIn("No --subnet supplied", stdout.getvalue())
 
         # Application completed successfully.
         self.assertIn("NetworkMapper is starting", stdout.getvalue())
