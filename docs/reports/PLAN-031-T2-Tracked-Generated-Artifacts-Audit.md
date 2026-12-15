@@ -20,12 +20,13 @@ PLAN-031 §2.3 (T2; issue #11) asked whether the three generated files
 tracked at the repository root are appropriate repository and reviewer
 context: `test_results.txt`, `review.diff` and `review.patch`.
 
-All three are **stale ad hoc snapshots that were committed by accident**:
+All three are **stale generated snapshots committed into the
+repository**; the operator's intent in committing them is unknown:
 - `review.diff` and `review.patch` are copies of review diffs. Every change
   in them is already in git history through the commits they were made
   from.
 - `test_results.txt` is an obsolete unit-test log. It records 66 tests and
-  one error; the suite now has 882 tests.
+  one error; the suite now has 882 tests (Claude-reported, issue #9).
 
 None of the four checks below found credentials, user-profile paths,
 email addresses or URLs. The only network identifiers are 15
@@ -99,7 +100,7 @@ earlier report and not re-checked; **[Unknown]**.
 |---|---|
 | Introduced | `034bc28` (2026-07-22, CLASS-007) inside a 16-file commit; never modified since **[Verified]** |
 | Ignore rule | Matched by `.gitignore:47` (`test_results.txt`), which `35a1021` (ACC-001) added on 2026-07-23, the day **after** the file was committed. Ignore rules do not untrack tracked files, which is why it remains **[Verified]** |
-| Content | A unittest console log: 66 tests, `FAILED (errors=1)`, one traceback in a CSV-export test **[Verified]**. STAB-001 later fixed that long-standing CSV-export failure **[Reported]**. The current suite has 882 tests **[Verified, issue #9 run]** |
+| Content | A unittest console log: 66 tests, `FAILED (errors=1)`, one traceback in a CSV-export test **[Verified]**. STAB-001 later fixed that long-standing CSV-export failure **[Reported]**. The current suite has 882 tests **[Reported (Claude, issue #9)]** |
 | Generation | UTF-16 LE with BOM and CRLF, which is consistent with Windows PowerShell 5.1 `>` redirection **[Deduction]** |
 | Hygiene | No credential keywords, IP or MAC addresses, emails, user-profile paths or URLs. The 125 long tokens are Python identifiers (123) and separator lines (2). Both traceback file references are under the repository directory **[Verified]** |
 | Other effects | VER-025 reports that its non-UTF-8 encoding breaks bare `pytest` collection **[Reported]** |
@@ -128,7 +129,7 @@ earlier report and not re-checked; **[Unknown]**.
 | Content | A unified diff of 3 files (the REPORT-001 report, `networkmapper/exporters/markdown_exporter.py`, `tests/test_markdown_exporter.py`), +892/−25. All after-versions were first committed in `8f9151c` (2026-08-06, REPORT-001) **[Verified]** |
 | Fidelity | All three sections match the diffs regenerated from in-history blobs exactly **[Verified]** |
 | Hygiene | No credential keywords, emails, user-profile paths or URLs. 15 IPv4 tokens (14 distinct), all private-range; 1 MAC-like token. All 14 addresses and the MAC also appear elsewhere in the current tree (12 of the addresses in `tests/`); within the patch they occur only in the REPORT-001 report and the Markdown exporter tests **[Verified]**. This is consistent with test-fixture origin **[Deduction]**. It does not establish that no value was ever copied from a real site; that origin is **[Unknown]** and outside this audit |
-| Generation | A review snapshot of the REPORT-001 change, later swept into the unrelated RULE-003 commit **[Deduction]** |
+| Generation | A review snapshot of the REPORT-001 change, later included in the unrelated RULE-003 commit **[Deduction]**. The operator's intent is **[Unknown]** |
 | References | ARCH-031, PLAN-031 and the draft documentation-hierarchy investigation only |
 | Risk as context | **Misleading and redundant**: an unrelated change inside a RULE-003 commit, duplicating history |
 
@@ -142,16 +143,17 @@ modified.
 | `review.diff` | Modified (working blob `f7cf8fb` ≠ committed `039d5cd`) | 160,474 B; last modified 2026-10-06; a different snapshot, with 5 diff sections (docs, networkmapper, tests) whose after-versions all exist in history |
 | `diff.md` | Untracked | 58,793 B; last modified 2026-09-29; 7 diff sections (devtools, docs, networkmapper, tests) whose after-versions all exist in history |
 
-Their contents were not hygiene-scanned. The local `review.diff` is still
-being overwritten by review workflows **[Deduction from its later date and
-the many "pre-existing, modified" mentions]**.
+Their contents were not hygiene-scanned. The local `review.diff` differs
+from the tracked version and is a later snapshot **[Verified: blob hash and
+modification date]**. How it is currently generated, and whether it is
+still regenerated, is **[Unknown]**.
 
 ## Recommendations
 
 | Artifact | Recommendation | Rationale |
 |---|---|---|
 | `test_results.txt` | **Remove from tracking.** Already covered by `.gitignore:47`, so nothing more is needed to keep it out | Obsolete and misleading; reportedly breaks bare pytest collection; no content worth keeping |
-| `review.diff` | **Remove from tracking**, keeping the local working copy (`git rm --cached`), and **add an ignore rule** | Duplicates history and is partly corrupted. The local copy is an active, different snapshot: a plain `git rm` would delete it, and without an ignore rule it would show as untracked and could be re-added |
+| `review.diff` | **Remove from tracking**, keeping the local working copy (`git rm --cached`), and **add an ignore rule** | Duplicates history and is partly corrupted. The local copy is a different, later snapshot: a plain `git rm` would delete it, and without an ignore rule it would show as untracked and could be re-added |
 | `review.patch` | **Remove from tracking** and **add an ignore rule** | Duplicates history; it is an unrelated change committed inside RULE-003 |
 | All three, until disposed | **Exclude from review context** (already PLAN-031 §2.3) | Their content is stale and could mislead an AI reviewer about the current state |
 
@@ -177,7 +179,7 @@ to the three inspected blobs and the method above.
   proof of absence.
 - If the follow-up uses `git rm` instead of `git rm --cached`, the local
   `review.diff` working copy is lost.
-- Without ignore rules, the same accidental commits can recur.
+- Without ignore rules, generated snapshots can be committed again.
 
 ## Assumptions
 
