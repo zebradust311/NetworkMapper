@@ -46,6 +46,11 @@ htmlcov/
 test_results.log
 test_results.txt
 
+# Local review snapshots at the repository root (PLAN-031 T2)
+/review.diff
+/review.patch
+/diff.md
+
 # ------------------------------------------------------------
 # Generated Output
 # ------------------------------------------------------------
