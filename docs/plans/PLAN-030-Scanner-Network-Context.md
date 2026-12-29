@@ -8,7 +8,9 @@ Approval: none. Issue #5 (PLAN-SCANNER-CONTEXT) authorizes writing this plan onl
 
 Design source: [ARCH-030](../reports/ARCH-030-Portable-Network-Evidence-Without-SNMP.md), Option R1 (§8.1), claim boundaries (§6), limitations (§4.3) and implementation choices (§9.2). Background: [ARCH-026](../reports/ARCH-026-Gateway-Relationship-Evidence-Readiness.md) and [ARCH-029](../reports/ARCH-029-Inventory-Mapping-Reporting-Capability-Boundaries.md).
 
-Baseline: `main` @ `91eb3b01377942fa55e7374b68cdda494e2f5ef4`. All file and line references are as of that commit.
+Baseline: `main` @ `91eb3b01377942fa55e7374b68cdda494e2f5ef4`. File and line references are as of that commit unless marked otherwise (see the refreshed assessment baseline below).
+
+Refreshed assessment baseline (revision 4, 2026-12-29): `main` @ `ba420aa83ebf8851b37f6844400a2b776d4542ba`. Between the two baselines, the only change to `networkmapper/`, `tests/` or `devtools/` is PLAN-031 T0 (`eb9ed7d1b3b142d769cf8e6d42d076a9c8850a5c`, merged in `65ad942667cc51dcad2b24611a5813eb728d5fc3`), which changes `tests/test_identity_pipeline.py` only. `ROADMAP.md` is unchanged. The plans added since (ARCH-031, PLAN-031) do not overlap this one. Every line reference into `application.py`, `local_subnet.py`, `nmap_provider.py`, `report_run.py`, `markdown_exporter.py` and `tests/test_application_cli.py` therefore still holds at the refreshed baseline. References into `tests/test_identity_pipeline.py` that describe its current state are given at the refreshed baseline and marked **[Repo @ ba420aa]**. The ones that describe the earlier state are kept as history and marked "historical, `91eb3b0`". This is static repository evidence, not a new runtime validation.
 
 Revision 2 (2026-12-02): addresses review findings R1–R4 on head `0193ed0`:
 - **R1:** a failed route lookup is reported as unavailable, never as "no route" (Sections 4.1, 4.5, 6.2, 6.3, 8, 12).
@@ -20,6 +22,8 @@ Revision 3 (2026-12-02): addresses re-review findings on head `0ec1d94`:
 - **R1b:** absence ("no configured route") is claimed only when the route table was read completely. A terminating-error policy and per-section counts prevent a failed read from looking like an empty list (Sections 5.3.1, 6.2, 6.3, 7.2, 8, 9.2, 12.2).
 - **R2b:** PowerShell stderr goes to the null device and never enters Python. The runner interface has no stderr field (Sections 5.2.1, 7.1, 7.2, 9.2; P2).
 - **R4b:** in-band marker datagrams are replaced by out-of-band timing and a separate per-adapter coverage and clock-offset check. Outcome precedence is explicit (Section 11).
+
+Revision 4 (2026-12-29): plan-only refresh under the approved PLAN-030-REFRESH amendment on issue #5 (head `f2d9b19`). It records the refreshed assessment baseline. It also records that Step 0 (test isolation) was already delivered by PLAN-031 T0, and aligns Sections 2, 9.1, 9.2, 10.3 and 13 with that. A dated clarification is added to Section 10.4 and its original statement is kept. The feature design, recommended decisions D1–D13, owner proposals P1–P6, the target-metadata alternatives and Gate G1 are unchanged and remain proposals pending owner decisions. This revision chooses none of them and does not authorize implementation.
 
 Production Code Modified: No. This is a planning document only.
 
@@ -72,7 +76,7 @@ The snapshot carries its collection time window, collection method and per-secti
 | Run metadata | `RunMetadata` is a frozen dataclass: `generated_at`, `scan_profile`, `customer_name`, `device_count`, `version` (`reporting/report_run.py:11-24`). It is built after discovery (`application.py:221-226`) | New optional fields with defaults (Section 4.6). Directory naming in `build_report_run_paths` (`report_run.py:63-66`) is unchanged |
 | Report | `MarkdownExporter.export(project, output_path, *, run_metadata=None)` renders `# Run Metadata` first when metadata is given (`markdown_exporter.py:30-73`) | The new section is rendered from `run_metadata`, directly after Run Metadata |
 | Replay artifact | `ObservationJsonExporter` writes `project.observations` only (PLAN-029 D3; `application.py:229-235`) | Untouched. Scanner context never enters it |
-| Tests | `tests/test_application_cli.py` patches `detect_local_subnet` in `_run_application` (`:50-129`) and at six ad hoc sites (patch blocks at `:260`, `:502`, `:564`, `:712`, `:739`, `:772`). `tests/test_identity_pipeline.py:134-153` does **not**, and runs with `sys.argv = ["networkmapper"]` (`:146`), so it performs a real local read on the test machine (ARCH-030 §7.5) | Every `Application.run()` test site must patch the new collector, and the identity-pipeline gap is fixed first (Section 9.1, Step 0) |
+| Tests | `tests/test_application_cli.py` patches `detect_local_subnet` in `_run_application` (`:50-129`) and at six ad hoc sites (patch blocks at `:260`, `:502`, `:564`, `:712`, `:739`, `:772`). *Historical, `91eb3b0`:* `tests/test_identity_pipeline.py:134-153` did **not** patch it and ran with `sys.argv = ["networkmapper"]` (`:146`), so it performed a real local read on the test machine (ARCH-030 §7.5). **[Repo @ ba420aa]** PLAN-031 T0 (`eb9ed7d`) closed that gap. The test now passes an explicit documentation-range subnet, `sys.argv = ["networkmapper", "--subnet", _TEST_SUBNET]` with `_TEST_SUBNET = "192.0.2.0/24"` (`:60`, `:168`). It replaces `detect_local_subnet` with a guard whose side effect `_fail_if_called` raises `AssertionError` (`:63-67`, `:165-167`). It asserts `detect_local_subnet_guard.assert_not_called()`, that `Subnet: 192.0.2.0/24` is printed and that the auto-detection message is absent (`:182-184`) | Every `Application.run()` test site must patch the new collector. The identity-pipeline isolation prerequisite (Section 9.1, Step 0) is already delivered and is kept as is |
 
 ---
 
@@ -608,7 +612,7 @@ One implementation PR, after plan approval, on a dedicated task branch. Each ste
 
 ### 9.1 Steps
 
-0. **Isolate the machine-reading test.** In `tests/test_identity_pipeline.py`, add `patch("networkmapper.application.detect_local_subnet", return_value=DetectedLocalSubnet(source_address="192.0.2.10", subnet_cidr="192.0.2.0/24"))` to the existing `with patch(...)` block (`:134-146`) and assert it was called once. No other change to the test. After this commit the full suite performs no real local read, so full validation can be run safely.
+0. **Isolate the machine-reading test: already delivered by PLAN-031 T0** (`eb9ed7d`, merged in `65ad942`). There is no Step 0 commit in the implementation PR. Keep the current isolation as it is (Section 2, **[Repo @ ba420aa]**): the explicit synthetic `--subnet 192.0.2.0/24`, the fail-if-called `detect_local_subnet` guard, and `detect_local_subnet_guard.assert_not_called()`. Do not replace the guard with a detector mock that returns a value or is expected to be called. The implementation PR starts from a base that contains T0, and Section 10.3 item 2 confirms that before the full suite runs.
 1. **Models and partition** (`models.py`, `partition.py`) with `tests/test_scanner_context_partition.py`.
 2. **Parser** (`parsing.py`) with `tests/test_scanner_context_parsing.py`. Pin property names here (Section 5.2).
 3. **Reader and collector** (`powershell_reader.py`, `collector.py`) with `tests/test_scanner_context_collector.py`. Fake runners only.
@@ -707,7 +711,7 @@ All fixtures are synthetic: `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24` 
 | `tests/test_report_run.py` | New fields default to empty or `None`; directory name unchanged with them set |
 | `tests/test_markdown_exporter.py` | No `scanner_context`: output byte-identical to baseline output for the same input. With a snapshot: section placed after Run Metadata. Scan-target lines appear only when `scan_targets` is non-empty |
 | `tests/test_application_cli.py` | Collector patched everywhere (Step 6). Flag absent: collector not called. Flag present: called once with the resolved subnets and `target_source`, before `DiscoveryEngine.discover`; snapshot reaches `MarkdownExporter` through `run_metadata`; console block printed; an `UNAVAILABLE` snapshot does not stop the run; `Project` construction is unchanged |
-| `tests/test_identity_pipeline.py` | Step 0 only |
+| `tests/test_identity_pipeline.py` | Step 0 already delivered by PLAN-031 T0. Keep its `detect_local_subnet` guard, explicit `--subnet` and `assert_not_called()` unchanged. Its `Application().run()` call site is covered by the `collect_scanner_context` patch check in Section 10.3 item 2, like every other site |
 
 **Boundary guard tests** (in `tests/test_scanner_context_collector.py`)
 1. No module under `networkmapper/observations/`, `identity/`, `relationships/`, `project/`, or the three non-Markdown exporters imports `networkmapper.scanner_context`.
@@ -742,7 +746,7 @@ All fixtures are synthetic: `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24` 
 ### 10.3 Validation for the future implementation
 
 1. Targeted: `python -m pytest tests/test_scanner_context_partition.py tests/test_scanner_context_parsing.py tests/test_scanner_context_collector.py tests/test_scanner_context_rendering.py tests/test_report_run.py tests/test_markdown_exporter.py tests/test_application_cli.py tests/test_identity_pipeline.py -q`.
-2. Before the full suite, confirm Step 0 is in place: `tests/test_identity_pipeline.py` patches `detect_local_subnet`, and every `Application().run()` call site in `tests/` patches `collect_scanner_context` (a `git grep` check recorded in the implementation report).
+2. Before the full suite, confirm that the PLAN-031 T0 isolation is still in place: `tests/test_identity_pipeline.py` still passes the explicit synthetic `--subnet`, still guards `detect_local_subnet` with the fail-if-called side effect, and still asserts `assert_not_called()`. Also confirm that every `Application().run()` call site in `tests/` patches `collect_scanner_context`. Record both as `git grep` checks in the implementation report.
 3. Full: `python -m devtools validate --all`. All existing tests plus new ones pass; benchmarks PASS.
 4. `git diff --stat <base> -- networkmapper/observations networkmapper/identity networkmapper/relationships networkmapper/project networkmapper/discovery devtools` is empty.
 5. No real snapshot in any committed file.
@@ -750,6 +754,8 @@ All fixtures are synthetic: `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24` 
 ### 10.4 Validation for this plan (performed)
 
 Static only: plan-only diff, Markdown link targets resolve, cited line ranges spot-checked at the baseline, sort keys reviewed for totality, and all examples use documentation ranges. Revision 2 adds a consistency check: the stale terms from revision 1 (`FAILED` lookup status, "returned no route", `own_address`, never-read wording) appear nowhere, and the S1 part counts sum to each target's size. The test suite was **not** run for this plan: the diff contains no code, and the full suite still contains the unpatched machine-reading test (Section 2). No execution result is claimed.
+
+*Current-state clarification (revision 4, 2026-12-29):* the paragraph above records what was true and what was done at revisions 1–3 (baseline `91eb3b0`), and it is left unchanged. Since then, PLAN-031 T0 (`eb9ed7d`) has isolated that test (Section 2, **[Repo @ ba420aa]**), so the stated reason not to run the full suite no longer applies to the current `main`. Revision 4 is still a documentation-only change, and the suite was again **not** run for it. Its validation is static: the diff contains only this file, relative links resolve, the obsolete Step 0 instructions are gone, and the new `tests/test_identity_pipeline.py` line references were checked against `ba420aa`. No execution result is claimed. Any pass/fail figures for T0 belong to issue #9 and its report, not to this plan.
 
 ---
 
@@ -909,7 +915,7 @@ or configuration changes after 09:14:05.
 | R2 | `Find-NetRoute` or another cmdlet sends traffic or needs elevation | Gate G1 before acceptance; P1 opt-in until then; design fallback to partition-only |
 | R3 | Property names or shapes differ from this plan | Pinned against Microsoft class docs in Step 2; strict parser with field-level issues; confirmed in G1 |
 | R4 | PowerShell blocked or constrained | Fail-soft statuses; scan unaffected |
-| R5 | A test reaches the real collector | Collector patched at every `Application.run()` site; Step 0 fixes the known gap; guard tests; implementation report records the check |
+| R5 | A test reaches the real collector | Collector patched at every `Application.run()` site; the known identity-pipeline gap is already closed by PLAN-031 T0 (Step 0) and rechecked in Section 10.3 item 2; guard tests; implementation report records the check |
 | R6 | Privacy: technician's configuration in a report that is later shared | P2–P6 proposals, allow-list enforced at serialization, preamble disclosure, `output/` is gitignored, no customer-facing use without a new decision |
 | R6b | Excluded properties exist transiently in the PowerShell process (Section 5.2.1), and what the OS provider reads is undocumented | Stated as a limit, not hidden. The owner chooses the guarantee level (P2-A or P2-B). `-Property` narrows what CIM sources populate |
 | R11 | A lookup error is mistaken for absence of a route | No "no route" lookup status; fixed "selection is unknown" wording; a rendering test forbids "no route" in lookup rows (R1) |
@@ -937,7 +943,7 @@ or configuration changes after 09:14:05.
 
 Accessed 2026-12-01 unless marked otherwise.
 
-**Repository** (baseline `91eb3b0`): `networkmapper/application.py`, `networkmapper/discovery/local_subnet.py`, `networkmapper/discovery/nmap_provider.py`, `networkmapper/reporting/report_run.py`, `networkmapper/exporters/markdown_exporter.py`, `tests/test_application_cli.py`, `tests/test_identity_pipeline.py`, `devtools/__main__.py`, `devtools/validate.py`, [PLAN-029](PLAN-029-Observation-JSON-Export.md), [ARCH-030](../reports/ARCH-030-Portable-Network-Evidence-Without-SNMP.md).
+**Repository** (baseline `91eb3b0`; refreshed at `ba420aa` for revision 4, where the only cited file that changed is `tests/test_identity_pipeline.py`): `networkmapper/application.py`, `networkmapper/discovery/local_subnet.py`, `networkmapper/discovery/nmap_provider.py`, `networkmapper/reporting/report_run.py`, `networkmapper/exporters/markdown_exporter.py`, `tests/test_application_cli.py`, `tests/test_identity_pipeline.py`, `devtools/__main__.py`, `devtools/validate.py`, [PLAN-029](PLAN-029-Observation-JSON-Export.md), [ARCH-030](../reports/ARCH-030-Portable-Network-Evidence-Without-SNMP.md).
 
 **Microsoft**
 - Find-NetRoute: https://learn.microsoft.com/en-us/powershell/module/nettcpip/find-netroute
